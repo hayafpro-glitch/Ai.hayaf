@@ -251,6 +251,14 @@ async function notifyOwners(from, name, inText, reply) {
   for (const o of OWNERS) await sendButtons(o, body, [{ id: `mute_${from}`, title: "إيقاف البوت عنه" }]);
 }
 
+// نقل فوري لرسالة تحتاج هياف (يعمل حتى لو الإشعارات متوقفة)
+async function relayToOwners(from, name, inText) {
+  if (!OWNERS.length) return;
+  await r1(["SET", `notified:${from}`, "1", "EX", "1800"]);
+  const body = `*رسالة تحتاج انتباهك*\n${name ? name + " — " : ""}+${from}\n\n"${clip(inText, 600)}"`;
+  for (const o of OWNERS) await sendButtons(o, body, [{ id: `mute_${from}`, title: "إيقاف البوت عنه" }]);
+}
+
 /* ---------- المحادثة ---------- */
 async function chat(from, msg, name, isOwner) {
   if (!isOwner) {
@@ -279,10 +287,14 @@ async function chat(from, msg, name, isOwner) {
   const history = await getHistory(from);
   const system = await buildSystem(history.length === 0);
   const raw = await askGemini(system, history, parts);
-  const reply = waFormat(raw || "تعذّر الرد الآن. أعد المحاولة بعد قليل.");
+  const relay = !!raw && /\[\[نقل\]\]/.test(raw);
+  const reply = waFormat((raw || "تعذّر الرد الآن. أعد المحاولة بعد قليل.").replace(/\[\[نقل\]\]/g, ""));
   await sendText(from, reply);
   if (raw) await saveTurn(from, saved, reply);
-  if (!isOwner) await notifyOwners(from, name, inText, reply);
+  if (!isOwner) {
+    if (relay) await relayToOwners(from, name, inText);
+    else await notifyOwners(from, name, inText, reply);
+  }
 }
 
 /* ---------- المدخل ---------- */
