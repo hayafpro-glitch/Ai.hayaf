@@ -7,6 +7,8 @@ const {
 } = process.env;
 const RATE_PER_MIN = +(process.env.RATE_PER_MIN || 8);
 const RATE_PER_DAY = +(process.env.RATE_PER_DAY || 150);
+const UTC_OFFSET = process.env.UTC_OFFSET !== undefined ? +process.env.UTC_OFFSET : 3; // اليمن
+const DEFAULT_AWAY_TEXT = "غير متاح حالياً. رسالتك وصلت وسأنقلها لهياف، وسيتواصل معك لاحقاً.";
 const HUMAN_TTL = 7200; // ثانيتان: مدة إيقاف البوت بعد ردّك اليدوي
 const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash";
 const GRAPH = `https://graph.facebook.com/${process.env.GRAPH_VERSION || "v21.0"}`;
@@ -99,11 +101,12 @@ async function askGemini(system, history, parts) {
   return out || null;
 }
 
-async function buildSystem(isFirst) {
-  const [persona, kb] = await Promise.all([r1(["GET", "persona"]), r1(["LRANGE", "kb", "0", "-1"])]);
+async function buildSystem(isFirst, from) {
+  const [persona, kb, note] = await Promise.all([r1(["GET", "persona"]), r1(["LRANGE", "kb", "0", "-1"]), r1(["HGET", "notes", from])]);
   let p = BASE_PROMPT;
   if (persona) p += `\nتعليمات إضافية من هياف عن شخصيتك وأسلوبك (لها الأولوية):\n${persona}\n`;
   if (kb && kb.length) p += `\nمعلومات علّمك إياها هياف:\n${kb.map((x) => "- " + x).join("\n")}\n`;
+  if (note) p += `\nملاحظة سرية من هياف عن هذا الشخص تحديداً (التزم بها في أسلوبك معه، ولا تذكرها له أبداً):\n${note}\n`;
   p += isFirst
     ? "\nهذه أول رسالة من هذا الشخص: رحّب به ترحيباً موجزاً جداً.\n"
     : "\nالمحادثة مستمرة مع هذا الشخص: لا تعد التحية ولا الترحيب، وكمّل مباشرة.\n";
@@ -139,6 +142,15 @@ const HELP = `*أوامر التحكم*
 - *اوقف 967...* ← يتجاهل رقماً
 - *شغّل 967...* ← يرجّعه
 - *الموقوفين* ← القائمة
+- *ملاحظة 967...: نص* ← ملاحظة عن شخص
+- *ملاحظة 967...* ← تعرضها
+- *احذف ملاحظة 967...* ← تحذفها
+- *الملاحظات* ← كل الملاحظات
+- *غياب 23:00-07:00* ← يحدد فترة الغياب
+- *غياب رسالة: ...* ← رسالة الغياب
+- *غياب صمت* ← لا يرد وقت الغياب
+- *غياب ايقاف* ← يلغي الغياب
+- *غياب* ← الحالة
 - *رد 967...: نص* ← ترد على شخص بنفسك
 - *انهاء 967...* ← ترجّعه للبوت
 - *ايقاف* / *تشغيل* ← للجميع
@@ -161,6 +173,8 @@ async function showMenu(to) {
     { id: "m_learn", title: "تعليمه معلومة", desc: "كيف تضيف شيئاً جديداً" },
     { id: "m_persona", title: "الشخصية والأسلوب", desc: "عرض أو مسح" },
     { id: "m_muted", title: "الأرقام الموقوفة", desc: "اضغط رقماً لإعادته" },
+    { id: "m_notes", title: "ملاحظات الأشخاص", desc: "أسلوب خاص مع كل شخص" },
+    { id: "m_away", title: "وضع الغياب", desc: "ساعات عدم التوفر" },
     paused ? { id: "m_resume", title: "تشغيل البوت", desc: "البوت متوقف عن الجميع الآن" } : { id: "m_pause", title: "إيقاف البوت للجميع", desc: "يتجاهل كل الناس" },
     { id: "m_notify", title: notifyOff ? "تفعيل الإشعارات" : "إيقاف الإشعارات", desc: notifyOff ? "الإشعارات متوقفة الآن" : "إشعار عند كل محادثة جديدة" },
     { id: "m_help", title: "الأوامر النصية", desc: "قائمة كل الأوامر" },
@@ -190,6 +204,38 @@ async function removeKb(i) {
   return true;
 }
 
+/* ---------- الغياب والملاحظات ---------- */
+const fmtT = (m) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+function localMinutes() {
+  const d = new Date(Date.now());
+  return (((d.getUTCHours() * 60 + d.getUTCMinutes() + UTC_OFFSET * 60) % 1440) + 1440) % 1440;
+}
+function inWindow(a) {
+  const t = localMinutes();
+  return a.s < a.e ? t >= a.s && t < a.e : t >= a.s || t < a.e;
+}
+async function getAway() {
+  const v = await r1(["GET", "away"]);
+  try { return v ? JSON.parse(v) : null; } catch (e) { return null; }
+}
+const setAway = (o) => r1(["SET", "away", JSON.stringify(o)]);
+
+async function awayStatus(to) {
+  const a = await getAway();
+  if (!a) return sendText(to, "وضع الغياب غير مفعّل.\nلتفعيله اكتب: *غياب 23:00-07:00*");
+  return sendButtons(to, `*وضع الغياب*\nالفترة: ${fmtT(a.s)} ← ${fmtT(a.e)} (UTC${UTC_OFFSET >= 0 ? "+" : ""}${UTC_OFFSET})\nالنمط: ${a.mode === "silent" ? "صمت (لا يرد)" : "رسالة ثابتة"}\n${a.mode === "silent" ? "" : `الرسالة: ${a.text || DEFAULT_AWAY_TEXT}`}`, [
+    { id: "m_away_off", title: "إيقاف الغياب" }, { id: "m_menu", title: "رجوع" },
+  ]);
+}
+
+async function showNotes(to) {
+  const flat = (await r1(["HGETALL", "notes"])) || [];
+  if (!flat.length) return sendText(to, "ما فيه ملاحظات.\nاكتب: *ملاحظة 967...: نص*");
+  const rows = [];
+  for (let i = 0; i < flat.length; i += 2) rows.push({ id: `note_${flat[i]}`, title: `+${flat[i]}`, desc: flat[i + 1] });
+  return sendList(to, `*ملاحظات الأشخاص* (${rows.length})\nاختر رقماً لعرضها أو حذفها.`, "عرض", rows);
+}
+
 async function ownerAction(to, id) {
   let m;
   switch (true) {
@@ -212,6 +258,15 @@ async function ownerAction(to, id) {
       return sendText(to, off ? "الإشعارات مفعّلة ✅" : "الإشعارات متوقفة ⛔");
     }
     case id === "m_help": return sendText(to, HELP);
+    case id === "m_notes": return showNotes(to);
+    case id === "m_away": return awayStatus(to);
+    case id === "m_away_off": await r1(["DEL", "away"]); return sendText(to, "أُوقف وضع الغياب ✅");
+    case !!(m = id.match(/^note_(\d+)$/)): {
+      const n = await r1(["HGET", "notes", m[1]]);
+      if (!n) return sendText(to, "غير موجودة.");
+      return sendButtons(to, `*+${m[1]}*\n${n}`, [{ id: `notedel_${m[1]}`, title: "حذف" }, { id: "m_notes", title: "رجوع" }]);
+    }
+    case !!(m = id.match(/^notedel_(\d+)$/)): await r1(["HDEL", "notes", m[1]]); return sendText(to, "انحذفت 🗑️");
     case !!(m = id.match(/^kb_(\d+)$/)): {
       const kb = (await r1(["LRANGE", "kb", "0", "-1"])) || [];
       const i = +m[1];
@@ -225,11 +280,12 @@ async function ownerAction(to, id) {
   }
 }
 
-const NEEDS_REDIS = /^(تعلّم|تعلم|المعلومات|احذف|حذف|الشخصية|الأسلوب|الاسلوب|مسح الشخصية|اوقف|أوقف|شغل|شغّل|الموقوفين|رد\s+\+?\d|انهاء|إنهاء|ايقاف|إيقاف|تشغيل|اشعارات|إشعارات|قائمة)/;
+const NEEDS_REDIS = /^(تعلّم|تعلم|المعلومات|احذف|حذف|الشخصية|الأسلوب|الاسلوب|مسح الشخصية|اوقف|أوقف|شغل|شغّل|الموقوفين|رد\s+\+?\d|انهاء|إنهاء|ملاحظة|الملاحظات|غياب|ايقاف|إيقاف|تشغيل|اشعارات|إشعارات|قائمة)/;
 
 // يرجع true إذا كانت الرسالة أمراً وتمت معالجتها
 async function ownerText(to, text) {
   const t = text.trim();
+  const tn = t.replace(/[٠-٩]/g, (d) => "٠١٢٣٤٥٦٧٨٩".indexOf(d));
   let m;
   if (/^(مساعدة|الاوامر|الأوامر)$/.test(t)) { await sendText(to, HELP); return true; }
   if (!NEEDS_REDIS.test(t)) return false;
@@ -238,14 +294,39 @@ async function ownerText(to, text) {
   if (/^(قائمة|القائمة|menu)$/i.test(t)) { await showMenu(to); return true; }
   if ((m = t.match(/^(?:تعلّم|تعلم)\s*[:：]?\s*([\s\S]+)/))) { await r1(["RPUSH", "kb", m[1].trim()]); await sendText(to, "حُفظت ✅"); return true; }
   if (/^(المعلومات|قائمة المعلومات)$/.test(t)) { await showKb(to); return true; }
-  if ((m = t.match(/^(?:احذف|حذف)\s+(\d+)$/))) { await sendText(to, (await removeKb(+m[1] - 1)) ? "انحذفت 🗑️" : "الرقم غير موجود."); return true; }
+  if ((m = tn.match(/^(?:احذف|حذف)\s+(\d+)$/))) { await sendText(to, (await removeKb(+m[1] - 1)) ? "انحذفت 🗑️" : "الرقم غير موجود."); return true; }
   if ((m = t.match(/^(?:الشخصية|الأسلوب|الاسلوب)\s*[:：]\s*([\s\S]+)/))) { await r1(["SET", "persona", m[1].trim()]); await sendText(to, "تم تغيير الشخصية ✅"); return true; }
   if (t === "مسح الشخصية") { await r1(["DEL", "persona"]); await sendText(to, "رجعت للأصل ✅"); return true; }
-  if ((m = t.match(/^(?:اوقف|أوقف)\s+(\+?[\d\s-]{7,})$/))) { const n = normNum(m[1]); await r1(["SADD", "muted", n]); await sendText(to, `أوقفت البوت عن +${n} ⛔`); return true; }
-  if ((m = t.match(/^(?:شغل|شغّل)\s+(\+?[\d\s-]{7,})$/))) { const n = normNum(m[1]); await r1(["SREM", "muted", n]); await sendText(to, `رجّعت البوت مع +${n} ✅`); return true; }
+  if ((m = tn.match(/^(?:اوقف|أوقف)\s+(\+?[\d\s-]{7,})$/))) { const n = normNum(m[1]); await r1(["SADD", "muted", n]); await sendText(to, `أوقفت البوت عن +${n} ⛔`); return true; }
+  if ((m = tn.match(/^(?:شغل|شغّل)\s+(\+?[\d\s-]{7,})$/))) { const n = normNum(m[1]); await r1(["SREM", "muted", n]); await sendText(to, `رجّعت البوت مع +${n} ✅`); return true; }
   if (t === "الموقوفين") { await showMuted(to); return true; }
-  if ((m = t.match(/^رد\s+(\+?[\d\s-]{7,})\s*[:：]\s*([\s\S]+)/))) { await ownerReplyTo(to, normNum(m[1]), m[2].trim()); return true; }
-  if ((m = t.match(/^(?:انهاء|إنهاء)\s+(\+?[\d\s-]{7,})$/))) { const n = normNum(m[1]); await r1(["DEL", `human:${n}`]); await sendText(to, `رجّعت البوت مع +${n} ✅`); return true; }
+  if ((m = tn.match(/^رد\s+(\+?[\d\s-]{7,})\s*[:：]\s*([\s\S]+)/))) { await ownerReplyTo(to, normNum(m[1]), m[2].trim()); return true; }
+  if ((m = tn.match(/^(?:انهاء|إنهاء)\s+(\+?[\d\s-]{7,})$/))) { const n = normNum(m[1]); await r1(["DEL", `human:${n}`]); await sendText(to, `رجّعت البوت مع +${n} ✅`); return true; }
+  // ملاحظات الأشخاص
+  if ((m = tn.match(/^ملاحظة\s+(\+?[\d\s-]{7,})\s*[:：]\s*([\s\S]+)/))) { const n = normNum(m[1]); await r1(["HSET", "notes", n, m[2].trim()]); await sendText(to, `حُفظت ملاحظة +${n} ✅`); return true; }
+  if ((m = tn.match(/^ملاحظة\s+(\+?[\d\s-]{7,})$/))) { const n = normNum(m[1]); const v = await r1(["HGET", "notes", n]); await sendText(to, v ? `*+${n}*\n${v}` : "ما فيه ملاحظة لهذا الرقم."); return true; }
+  if ((m = tn.match(/^(?:احذف|حذف)\s+ملاحظة\s+(\+?[\d\s-]{7,})$/))) { const n = normNum(m[1]); await r1(["HDEL", "notes", n]); await sendText(to, "انحذفت 🗑️"); return true; }
+  if (t === "الملاحظات") { await showNotes(to); return true; }
+  // وضع الغياب
+  if (t === "غياب") { await awayStatus(to); return true; }
+  if ((m = tn.match(/^غياب\s+(\d{1,2})(?::(\d{2}))?\s*-\s*(\d{1,2})(?::(\d{2}))?$/))) {
+    const h1 = +m[1], mi1 = +(m[2] || 0), h2 = +m[3], mi2 = +(m[4] || 0);
+    if (h1 > 23 || h2 > 23 || mi1 > 59 || mi2 > 59 || h1 * 60 + mi1 === h2 * 60 + mi2) { await sendText(to, "صيغة غير صحيحة. مثال: *غياب 23:00-07:00*"); return true; }
+    const cur = (await getAway()) || { mode: "msg", text: DEFAULT_AWAY_TEXT };
+    await setAway({ ...cur, s: h1 * 60 + mi1, e: h2 * 60 + mi2 });
+    await awayStatus(to); return true;
+  }
+  if ((m = t.match(/^غياب\s+رسالة\s*[:：]\s*([\s\S]+)/))) {
+    const cur = await getAway();
+    if (!cur) { await sendText(to, "حدد الفترة أولاً: *غياب 23:00-07:00*"); return true; }
+    await setAway({ ...cur, mode: "msg", text: m[1].trim() }); await awayStatus(to); return true;
+  }
+  if (t === "غياب صمت") {
+    const cur = await getAway();
+    if (!cur) { await sendText(to, "حدد الفترة أولاً: *غياب 23:00-07:00*"); return true; }
+    await setAway({ ...cur, mode: "silent" }); await awayStatus(to); return true;
+  }
+  if (/^غياب\s+(ايقاف|إيقاف|الغاء|إلغاء)$/.test(t)) { await r1(["DEL", "away"]); await sendText(to, "أُوقف وضع الغياب ✅"); return true; }
   if (/^(ايقاف|إيقاف)$/.test(t)) { await ownerAction(to, "m_pause"); return true; }
   if (t === "تشغيل") { await ownerAction(to, "m_resume"); return true; }
   if ((m = t.match(/^(?:اشعارات|إشعارات)\s+(تشغيل|ايقاف|إيقاف)$/))) {
@@ -315,15 +396,26 @@ async function rateLimited(from) {
 }
 
 /* ---------- المحادثة ---------- */
+const labelOf = (msg) =>
+  (msg.type === "text" ? msg.text.body : msg.type === "audio" ? "[رسالة صوتية]" : msg.type === "image" ? `[صورة] ${msg.image?.caption || ""}` : `[${msg.type}]`).trim();
+
+async function handleAway(from, name, msg, away) {
+  const label = labelOf(msg);
+  const text = away.text || DEFAULT_AWAY_TEXT;
+  if (away.mode !== "silent" && (await r1(["SET", `awaysent:${from}`, "1", "NX", "EX", "21600"])) === "OK") await sendText(from, text);
+  await notifyOwners(from, name, label, away.mode === "silent" ? "(وضع الغياب: لم يُرد)" : text);
+}
+
 async function chat(from, msg, name, isOwner) {
   if (!isOwner) {
     if (await r1(["GET", "paused"])) return;
     if ((await r1(["SISMEMBER", "muted", from])) === 1) return;
     if (await rateLimited(from)) return;
     if (await r1(["GET", `human:${from}`])) {
-      const label = msg.type === "text" ? msg.text.body : msg.type === "audio" ? "[رسالة صوتية]" : msg.type === "image" ? `[صورة] ${msg.image?.caption || ""}` : `[${msg.type}]`;
-      return forwardHuman(from, name, label.trim());
+      return forwardHuman(from, name, labelOf(msg));
     }
+    const away = await getAway();
+    if (away && away.s !== undefined && inWindow(away)) return handleAway(from, name, msg, away);
   }
   await markReadTyping(msg.id);
 
@@ -345,7 +437,7 @@ async function chat(from, msg, name, isOwner) {
   }
 
   const history = await getHistory(from);
-  const system = await buildSystem(history.length === 0);
+  const system = await buildSystem(history.length === 0, from);
   const raw = await askGemini(system, history, parts);
   const relay = !!raw && /\[\[نقل\]\]/.test(raw);
   const reply = waFormat((raw || "تعذّر الرد الآن. أعد المحاولة بعد قليل.").replace(/\[\[نقل\]\]/g, ""));
