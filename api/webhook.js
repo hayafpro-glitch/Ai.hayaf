@@ -1,9 +1,13 @@
+const crypto = require("crypto");
 const BASE_PROMPT = require("../prompt.js");
 
 const {
   VERIFY_TOKEN, WA_TOKEN, PHONE_NUMBER_ID, GEMINI_API_KEY,
-  UPSTASH_REDIS_REST_URL, UPSTASH_REDIS_REST_TOKEN,
+  UPSTASH_REDIS_REST_URL, UPSTASH_REDIS_REST_TOKEN, APP_SECRET,
 } = process.env;
+const RATE_PER_MIN = +(process.env.RATE_PER_MIN || 8);
+const RATE_PER_DAY = +(process.env.RATE_PER_DAY || 150);
+const HUMAN_TTL = 7200; // ثانيتان: مدة إيقاف البوت بعد ردّك اليدوي
 const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash";
 const GRAPH = `https://graph.facebook.com/${process.env.GRAPH_VERSION || "v21.0"}`;
 const digits = (s) => String(s || "").replace(/\D/g, "");
@@ -33,7 +37,10 @@ async function wa(payload) {
     headers: { Authorization: `Bearer ${WA_TOKEN}`, "Content-Type": "application/json" },
     body: JSON.stringify({ messaging_product: "whatsapp", ...payload }),
   });
-  if (!r.ok) console.error("WhatsApp error:", await r.text());
+  let data = null;
+  try { data = await r.json(); } catch (e) {}
+  if (!r.ok) { console.error("WhatsApp error:", JSON.stringify(data)); return { ok: false, error: data?.error }; }
+  return { ok: true, id: data?.messages?.[0]?.id };
 }
 const sendText = (to, body) => wa({ to, type: "text", text: { body: clip(body, 4000) } });
 const sendButtons = (to, body, buttons) =>
@@ -55,7 +62,7 @@ const sendList = (to, body, btn, rows) =>
       },
     },
   });
-const markReadTyping = (id) => wa({ status: "read", message_id: id, typing_indicator: { type: "text" } }).catch(() => {});
+const markReadTyping = (id) => wa({ status: "read", message_id: id, typing_indicator: { type: "text" } });
 
 function waFormat(t) {
   return t
@@ -132,8 +139,12 @@ const HELP = `*أوامر التحكم*
 - *اوقف 967...* ← يتجاهل رقماً
 - *شغّل 967...* ← يرجّعه
 - *الموقوفين* ← القائمة
+- *رد 967...: نص* ← ترد على شخص بنفسك
+- *انهاء 967...* ← ترجّعه للبوت
 - *ايقاف* / *تشغيل* ← للجميع
-- *اشعارات تشغيل* / *اشعارات ايقاف*`;
+- *اشعارات تشغيل* / *اشعارات ايقاف*
+
+_وأسهل طريقة للرد: اسحب أي إشعار وردّ عليه._`;
 
 function normNum(x) {
   let d = digits(x);
@@ -208,12 +219,13 @@ async function ownerAction(to, id) {
       return sendButtons(to, `*${i + 1}.* ${kb[i]}`, [{ id: `delok_${i}`, title: "حذف" }, { id: "m_kb", title: "رجوع" }]);
     }
     case !!(m = id.match(/^delok_(\d+)$/)): return sendText(to, (await removeKb(+m[1])) ? "انحذفت 🗑️" : "غير موجودة.");
+    case !!(m = id.match(/^release_(\d+)$/)): await r1(["DEL", `human:${m[1]}`]); return sendText(to, `رجّعت البوت مع +${m[1]} ✅`);
     case !!(m = id.match(/^mute_(\d+)$/)): await r1(["SADD", "muted", m[1]]); return sendText(to, `أوقفت البوت عن +${m[1]} ⛔`);
     case !!(m = id.match(/^unmute_(\d+)$/)): await r1(["SREM", "muted", m[1]]); return sendText(to, `رجّعت البوت مع +${m[1]} ✅`);
   }
 }
 
-const NEEDS_REDIS = /^(تعلّم|تعلم|المعلومات|احذف|حذف|الشخصية|الأسلوب|الاسلوب|مسح الشخصية|اوقف|أوقف|شغل|شغّل|الموقوفين|ايقاف|إيقاف|تشغيل|اشعارات|إشعارات|قائمة)/;
+const NEEDS_REDIS = /^(تعلّم|تعلم|المعلومات|احذف|حذف|الشخصية|الأسلوب|الاسلوب|مسح الشخصية|اوقف|أوقف|شغل|شغّل|الموقوفين|رد\s+\+?\d|انهاء|إنهاء|ايقاف|إيقاف|تشغيل|اشعارات|إشعارات|قائمة)/;
 
 // يرجع true إذا كانت الرسالة أمراً وتمت معالجتها
 async function ownerText(to, text) {
@@ -232,6 +244,8 @@ async function ownerText(to, text) {
   if ((m = t.match(/^(?:اوقف|أوقف)\s+(\+?[\d\s-]{7,})$/))) { const n = normNum(m[1]); await r1(["SADD", "muted", n]); await sendText(to, `أوقفت البوت عن +${n} ⛔`); return true; }
   if ((m = t.match(/^(?:شغل|شغّل)\s+(\+?[\d\s-]{7,})$/))) { const n = normNum(m[1]); await r1(["SREM", "muted", n]); await sendText(to, `رجّعت البوت مع +${n} ✅`); return true; }
   if (t === "الموقوفين") { await showMuted(to); return true; }
+  if ((m = t.match(/^رد\s+(\+?[\d\s-]{7,})\s*[:：]\s*([\s\S]+)/))) { await ownerReplyTo(to, normNum(m[1]), m[2].trim()); return true; }
+  if ((m = t.match(/^(?:انهاء|إنهاء)\s+(\+?[\d\s-]{7,})$/))) { const n = normNum(m[1]); await r1(["DEL", `human:${n}`]); await sendText(to, `رجّعت البوت مع +${n} ✅`); return true; }
   if (/^(ايقاف|إيقاف)$/.test(t)) { await ownerAction(to, "m_pause"); return true; }
   if (t === "تشغيل") { await ownerAction(to, "m_resume"); return true; }
   if ((m = t.match(/^(?:اشعارات|إشعارات)\s+(تشغيل|ايقاف|إيقاف)$/))) {
@@ -243,12 +257,22 @@ async function ownerText(to, text) {
 }
 
 /* ---------- إشعار المالك ---------- */
+const REPLY_HINT = "\n\n_للرد عليه: اسحب هذه الرسالة وردّ عليها._";
+
+// يرسل لكل المالكين ويربط الرسالة بالعميل ليتمكن المالك من الرد بالسحب
+async function sendToOwners(customer, body, buttons) {
+  for (const o of OWNERS) {
+    const r = await sendButtons(o, body + REPLY_HINT, buttons);
+    if (r.ok && r.id) await r1(["SET", `relay:${r.id}`, customer, "EX", "604800"]);
+  }
+}
+
 async function notifyOwners(from, name, inText, reply) {
   if (!OWNERS.length || !UPSTASH_REDIS_REST_URL) return;
   if (await r1(["GET", "notify_off"])) return;
   if ((await r1(["SET", `notified:${from}`, "1", "NX", "EX", "1800"])) !== "OK") return;
   const body = `*محادثة جديدة*\n${name ? name + " — " : ""}+${from}\n\n"${clip(inText, 200)}"\n\n*رد البوت:*\n${clip(reply, 250)}`;
-  for (const o of OWNERS) await sendButtons(o, body, [{ id: `mute_${from}`, title: "إيقاف البوت عنه" }]);
+  await sendToOwners(from, body, [{ id: `mute_${from}`, title: "إيقاف البوت عنه" }]);
 }
 
 // نقل فوري لرسالة تحتاج هياف (يعمل حتى لو الإشعارات متوقفة)
@@ -256,7 +280,38 @@ async function relayToOwners(from, name, inText) {
   if (!OWNERS.length) return;
   await r1(["SET", `notified:${from}`, "1", "EX", "1800"]);
   const body = `*رسالة تحتاج انتباهك*\n${name ? name + " — " : ""}+${from}\n\n"${clip(inText, 600)}"`;
-  for (const o of OWNERS) await sendButtons(o, body, [{ id: `mute_${from}`, title: "إيقاف البوت عنه" }]);
+  await sendToOwners(from, body, [{ id: `mute_${from}`, title: "إيقاف البوت عنه" }]);
+}
+
+// رسالة عميل أثناء تدخّلك اليدوي: تصلك مباشرة بدون رد من البوت
+async function forwardHuman(from, name, inText) {
+  const body = `*${name ? name + " — " : ""}+${from}*\n\n"${clip(inText, 600)}"`;
+  await sendToOwners(from, body, [{ id: `release_${from}`, title: "إرجاع للبوت" }]);
+}
+
+// المالك يرد بنفسه على عميل
+async function ownerReplyTo(owner, target, text) {
+  const r = await sendText(target, text);
+  if (!r.ok) {
+    return sendText(owner, r.error?.code === 131047 ? "تعذّر الإرسال: مرّت 24 ساعة على آخر رسالة منه." : "تعذّر الإرسال، تأكد من الرقم.");
+  }
+  await r1(["SET", `human:${target}`, "1", "EX", String(HUMAN_TTL)]);
+  return sendButtons(owner, `أُرسلت إلى +${target} ✅\nالبوت متوقف معه ساعتين.`, [{ id: `release_${target}`, title: "إرجاع للبوت" }]);
+}
+
+// حد الرسائل لكل رقم
+async function rateLimited(from) {
+  const res = await redis([
+    ["INCR", `rl:${from}`], ["EXPIRE", `rl:${from}`, "60", "NX"],
+    ["INCR", `rd:${from}`], ["EXPIRE", `rd:${from}`, "86400", "NX"],
+  ]);
+  if (!res) return false;
+  const perMin = res[0].result, perDay = res[2].result;
+  if (perMin > RATE_PER_MIN || perDay > RATE_PER_DAY) {
+    if (perMin === RATE_PER_MIN + 1) await sendText(from, "تمهّل قليلاً.");
+    return true;
+  }
+  return false;
 }
 
 /* ---------- المحادثة ---------- */
@@ -264,12 +319,17 @@ async function chat(from, msg, name, isOwner) {
   if (!isOwner) {
     if (await r1(["GET", "paused"])) return;
     if ((await r1(["SISMEMBER", "muted", from])) === 1) return;
+    if (await rateLimited(from)) return;
+    if (await r1(["GET", `human:${from}`])) {
+      const label = msg.type === "text" ? msg.text.body : msg.type === "audio" ? "[رسالة صوتية]" : msg.type === "image" ? `[صورة] ${msg.image?.caption || ""}` : `[${msg.type}]`;
+      return forwardHuman(from, name, label.trim());
+    }
   }
   await markReadTyping(msg.id);
 
   let parts, saved, inText;
   if (msg.type === "text") {
-    inText = msg.text.body; parts = [{ text: inText }]; saved = inText;
+    inText = msg.text.body.slice(0, 2000); parts = [{ text: inText }]; saved = inText;
   } else if (msg.type === "audio" || msg.type === "image") {
     const media = await fetchMedia(msg[msg.type].id);
     if (!media || media.tooBig) return sendText(from, "ما استطعت فتحها. أرسلها نصاً.");
@@ -298,16 +358,51 @@ async function chat(from, msg, name, isOwner) {
 }
 
 /* ---------- المدخل ---------- */
-module.exports = async (req, res) => {
+function readRaw(req) {
+  return new Promise((resolve, reject) => {
+    const c = [];
+    req.on("data", (d) => c.push(d));
+    req.on("end", () => resolve(Buffer.concat(c)));
+    req.on("error", reject);
+  });
+}
+
+// بديل عند عدم توفر النص الخام: يعيد التسلسل بنفس طريقة Meta (يونيكود مهرّب و \/)
+function metaStringify(obj) {
+  return JSON.stringify(obj)
+    .replace(/[\u0080-\uffff]/g, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"))
+    .replace(/\//g, "\\/");
+}
+
+function verifySignature(req, raw, body) {
+  const sig = String(req.headers["x-hub-signature-256"] || "");
+  const payload = raw || Buffer.from(metaStringify(body));
+  const expected = "sha256=" + crypto.createHmac("sha256", APP_SECRET).update(payload).digest("hex");
+  const a = Buffer.from(sig), b = Buffer.from(expected);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+async function handler(req, res) {
   if (req.method === "GET") {
-    const q = req.query;
+    const q = req.query || Object.fromEntries(new URL(req.url, "http://x").searchParams);
     if (q["hub.mode"] === "subscribe" && q["hub.verify_token"] === VERIFY_TOKEN) return res.status(200).send(q["hub.challenge"]);
     return res.status(403).send("Forbidden");
   }
   if (req.method !== "POST") return res.status(405).end();
 
   try {
-    const value = req.body?.entry?.[0]?.changes?.[0]?.value;
+    let raw = null, body = req.body;
+    if (body === undefined) raw = await readRaw(req);
+    else if (Buffer.isBuffer(body) || typeof body === "string") raw = Buffer.from(body);
+    if (raw) {
+      try { body = JSON.parse(raw.toString("utf8")); } catch (e) { return res.status(400).end(); }
+    }
+    if (APP_SECRET && !verifySignature(req, raw, body)) {
+      console.error("Signature check failed", raw ? "(raw body)" : "(re-serialized body)");
+      return res.status(401).end();
+    }
+
+    const value = body?.entry?.[0]?.changes?.[0]?.value;
     const msg = value?.messages?.[0];
     if (!msg || value?.metadata?.phone_number_id !== PHONE_NUMBER_ID) return res.status(200).end();
     if (await isDuplicate(msg.id)) return res.status(200).end();
@@ -323,11 +418,21 @@ module.exports = async (req, res) => {
       }
       return res.status(200).end();
     }
-    if (isOwner && msg.type === "text" && (await ownerText(from, msg.text.body))) return res.status(200).end();
+
+    if (isOwner && msg.type === "text") {
+      if (msg.context?.id) {
+        const target = await r1(["GET", `relay:${msg.context.id}`]);
+        if (target) { await ownerReplyTo(from, target, msg.text.body); return res.status(200).end(); }
+      }
+      if (await ownerText(from, msg.text.body)) return res.status(200).end();
+    }
 
     await chat(from, msg, name, isOwner);
   } catch (e) {
     console.error(e);
   }
   return res.status(200).end();
-};
+}
+
+module.exports = handler;
+module.exports.config = { api: { bodyParser: false } };
