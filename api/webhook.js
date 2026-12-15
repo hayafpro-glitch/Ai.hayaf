@@ -2,15 +2,16 @@ const BASE_PROMPT = require("../prompt.js");
 
 const {
   VERIFY_TOKEN, WA_TOKEN, PHONE_NUMBER_ID, GEMINI_API_KEY,
-  GEMINI_MODEL = "gemini-2.5-flash",
-  GRAPH_VERSION = "v21.0",
-  OWNER_NUMBERS = "",
   UPSTASH_REDIS_REST_URL, UPSTASH_REDIS_REST_TOKEN,
 } = process.env;
-
-const OWNERS = OWNER_NUMBERS.split(",").map((s) => s.replace(/\D/g, "")).filter(Boolean);
+const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+const GRAPH = `https://graph.facebook.com/${process.env.GRAPH_VERSION || "v21.0"}`;
+const digits = (s) => String(s || "").replace(/\D/g, "");
+const OWNERS = (process.env.OWNER_NUMBERS || "").split(",").map(digits).filter(Boolean);
 const MAX_TURNS = 10;
+const clip = (s, n) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
 
+/* ---------- Redis (Upstash REST) ---------- */
 async function redis(commands) {
   if (!UPSTASH_REDIS_REST_URL) return null;
   const r = await fetch(`${UPSTASH_REDIS_REST_URL}/pipeline`, {
@@ -20,140 +21,275 @@ async function redis(commands) {
   });
   return r.json();
 }
+async function r1(cmd) {
+  const res = await redis([cmd]);
+  return res ? res[0].result : null;
+}
 
+/* ---------- WhatsApp ---------- */
+async function wa(payload) {
+  const r = await fetch(`${GRAPH}/${PHONE_NUMBER_ID}/messages`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${WA_TOKEN}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ messaging_product: "whatsapp", ...payload }),
+  });
+  if (!r.ok) console.error("WhatsApp error:", await r.text());
+}
+const sendText = (to, body) => wa({ to, type: "text", text: { body: clip(body, 4000) } });
+const sendButtons = (to, body, buttons) =>
+  wa({
+    to, type: "interactive",
+    interactive: {
+      type: "button", body: { text: clip(body, 1000) },
+      action: { buttons: buttons.slice(0, 3).map((b) => ({ type: "reply", reply: { id: b.id, title: clip(b.title, 20) } })) },
+    },
+  });
+const sendList = (to, body, btn, rows) =>
+  wa({
+    to, type: "interactive",
+    interactive: {
+      type: "list", body: { text: clip(body, 1000) },
+      action: {
+        button: clip(btn, 20),
+        sections: [{ title: "الخيارات", rows: rows.slice(0, 10).map((r) => ({ id: r.id, title: clip(r.title, 24), description: r.desc ? clip(r.desc, 72) : undefined })) }],
+      },
+    },
+  });
+const markReadTyping = (id) => wa({ status: "read", message_id: id, typing_indicator: { type: "text" } }).catch(() => {});
+
+function waFormat(t) {
+  return t
+    .replace(/\*\*(.+?)\*\*/gs, "*$1*")
+    .replace(/^#{1,6}\s*(.+)$/gm, "*$1*")
+    .replace(/^\s*\*\s+/gm, "- ")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+async function fetchMedia(id) {
+  const h = { Authorization: `Bearer ${WA_TOKEN}` };
+  const meta = await (await fetch(`${GRAPH}/${id}`, { headers: h })).json();
+  if (!meta.url) return null;
+  if (meta.file_size && meta.file_size > 15 * 1024 * 1024) return { tooBig: true };
+  const r = await fetch(meta.url, { headers: h });
+  const buf = Buffer.from(await r.arrayBuffer());
+  return { data: buf.toString("base64"), mime: String(meta.mime_type || "").split(";")[0] };
+}
+
+/* ---------- Gemini ---------- */
+async function askGemini(system, history, parts) {
+  const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: system }] },
+      contents: [...history, { role: "user", parts }],
+    }),
+  });
+  const data = await r.json();
+  const out = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("");
+  if (!out) console.error("Gemini error:", JSON.stringify(data));
+  return out || null;
+}
+
+async function buildSystem(isFirst) {
+  const [persona, kb] = await Promise.all([r1(["GET", "persona"]), r1(["LRANGE", "kb", "0", "-1"])]);
+  let p = BASE_PROMPT;
+  if (persona) p += `\nتعليمات إضافية من هياف عن شخصيتك وأسلوبك (لها الأولوية):\n${persona}\n`;
+  if (kb && kb.length) p += `\nمعلومات علّمك إياها هياف:\n${kb.map((x) => "- " + x).join("\n")}\n`;
+  p += isFirst
+    ? "\nهذه أول رسالة من هذا الشخص: رحّب به ترحيباً موجزاً جداً.\n"
+    : "\nالمحادثة مستمرة مع هذا الشخص: لا تعد التحية ولا الترحيب، وكمّل مباشرة.\n";
+  return p;
+}
+
+/* ---------- ذاكرة المحادثة ---------- */
 async function isDuplicate(id) {
-  const res = await redis([["SET", `seen:${id}`, "1", "NX", "EX", "3600"]]);
-  return res ? res[0].result !== "OK" : false;
+  const res = await r1(["SET", `seen:${id}`, "1", "NX", "EX", "3600"]);
+  return res !== null && res !== "OK";
 }
-
 async function getHistory(from) {
-  const res = await redis([["LRANGE", `chat:${from}`, "0", "-1"]]);
-  return res ? res[0].result.map((s) => JSON.parse(s)) : [];
+  const res = await r1(["LRANGE", `chat:${from}`, "0", "-1"]);
+  return res ? res.map((s) => JSON.parse(s)) : [];
 }
-
 async function saveTurn(from, userText, botText) {
   await redis([
-    ["RPUSH", `chat:${from}`, JSON.stringify({ role: "user", parts: [{ text: userText }] }),
-      JSON.stringify({ role: "model", parts: [{ text: botText }] })],
+    ["RPUSH", `chat:${from}`, JSON.stringify({ role: "user", parts: [{ text: userText }] }), JSON.stringify({ role: "model", parts: [{ text: botText }] })],
     ["LTRIM", `chat:${from}`, String(-MAX_TURNS * 2), "-1"],
     ["EXPIRE", `chat:${from}`, "604800"],
   ]);
 }
 
-async function buildSystemPrompt() {
-  const res = await redis([["GET", "persona"], ["LRANGE", "kb", "0", "-1"]]);
-  let p = BASE_PROMPT;
-  if (res) {
-    if (res[0].result) p += `\nالأسلوب والشخصية (من هياف):\n${res[0].result}\n`;
-    const kb = res[1].result || [];
-    if (kb.length) p += `\nمعلومات علّمك إياها هياف:\n${kb.map((x) => "- " + x).join("\n")}\n`;
-  }
-  return p;
-}
+/* ---------- لوحة التحكم (للمالك فقط) ---------- */
+const HELP = `*أوامر التحكم*
 
-async function askGemini(system, history, text) {
-  const r = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: system }] },
-        contents: [...history, { role: "user", parts: [{ text }] }],
-      }),
-    }
-  );
-  const data = await r.json();
-  const out = data?.candidates?.[0]?.content?.parts?.map((p) => p.text).join("");
-  if (!out) console.error("Gemini error:", JSON.stringify(data));
-  return out || null;
-}
-
-async function sendWhatsApp(to, body) {
-  const r = await fetch(`https://graph.facebook.com/${GRAPH_VERSION}/${PHONE_NUMBER_ID}/messages`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${WA_TOKEN}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ messaging_product: "whatsapp", to, type: "text", text: { body } }),
-  });
-  if (!r.ok) console.error("WhatsApp send error:", await r.text());
-}
-
-const HELP = `أوامر التحكم (لك فقط):
-• تعلّم: [معلومة] ← يحفظها
-• المعلومات ← يعرض كل المحفوظ
-• احذف 3 ← يحذف رقم 3
-• الشخصية: [وصف أسلوبه] ← يغيّر شخصيته
-• مسح الشخصية ← يرجعها للأصل
-• اوقف 967XXXXXXXXX ← البوت يتجاهل هذا الرقم
-• شغّل 967XXXXXXXXX ← يرجّعه يرد عليه
-• الموقوفين ← قائمة الأرقام الموقوفة`;
+- *قائمة* ← لوحة الأزرار
+- *تعلّم: ...* ← يحفظ معلومة
+- *المعلومات* ← المحفوظ
+- *احذف 3* ← يحذف رقم 3
+- *الشخصية: ...* ← يغيّر أسلوبه
+- *مسح الشخصية* ← يرجعها للأصل
+- *اوقف 967...* ← يتجاهل رقماً
+- *شغّل 967...* ← يرجّعه
+- *الموقوفين* ← القائمة
+- *ايقاف* / *تشغيل* ← للجميع
+- *اشعارات تشغيل* / *اشعارات ايقاف*`;
 
 function normNum(x) {
-  let d = x.replace(/\D/g, "");
+  let d = digits(x);
   if (d.startsWith("00")) d = d.slice(2);
   if (d.length === 9 && d.startsWith("7")) d = "967" + d;
   else if (d.length === 10 && d.startsWith("0")) d = "967" + d.slice(1);
   return d;
 }
 
-// يرجع نص الرد إذا كانت الرسالة أمر، وإلا null
-async function ownerCommand(text) {
-  const t = text.trim();
-  if (!UPSTASH_REDIS_REST_URL && /^(تعلّم|تعلم|المعلومات|احذف|الشخصية|مسح الشخصية|مساعدة|اوقف|أوقف|شغل|شغّل|الموقوفين)/.test(t))
-    return "قاعدة Upstash مو مربوطة، أضف UPSTASH_REDIS_REST_URL و UPSTASH_REDIS_REST_TOKEN في Vercel.";
-
-  let m;
-  if (/^(مساعدة|الاوامر|الأوامر)$/.test(t)) return HELP;
-
-  if ((m = t.match(/^(?:تعلّم|تعلم)\s*[:：]?\s*([\s\S]+)/))) {
-    await redis([["RPUSH", "kb", m[1].trim()]]);
-    return "تمام، حفظتها ✅";
-  }
-  if (/^(المعلومات|قائمة المعلومات)$/.test(t)) {
-    const kb = (await redis([["LRANGE", "kb", "0", "-1"]]))[0].result;
-    return kb.length ? kb.map((x, i) => `${i + 1}. ${x}`).join("\n") : "ما علّمتني شي للحين.";
-  }
-  if ((m = t.match(/^(?:احذف|حذف)\s+(\d+)$/))) {
-    const kb = (await redis([["LRANGE", "kb", "0", "-1"]]))[0].result;
-    const i = parseInt(m[1], 10) - 1;
-    if (i < 0 || i >= kb.length) return "الرقم غير موجود.";
-    kb.splice(i, 1);
-    const cmds = [["DEL", "kb"]];
-    if (kb.length) cmds.push(["RPUSH", "kb", ...kb]);
-    await redis(cmds);
-    return "انحذفت 🗑️";
-  }
-  if ((m = t.match(/^(?:الشخصية|الأسلوب|الاسلوب)\s*[:：]\s*([\s\S]+)/))) {
-    await redis([["SET", "persona", m[1].trim()]]);
-    return "غيّرت شخصيتي ✅";
-  }
-  if ((m = t.match(/^(?:اوقف|أوقف)\s+(\+?[\d\s-]{7,})$/))) {
-    const n = normNum(m[1]);
-    await redis([["SADD", "muted", n]]);
-    return `تم إيقاف البوت عن ${n} ⛔`;
-  }
-  if ((m = t.match(/^(?:شغل|شغّل)\s+(\+?[\d\s-]{7,})$/))) {
-    const n = normNum(m[1]);
-    await redis([["SREM", "muted", n]]);
-    return `رجّعت البوت يرد على ${n} ✅`;
-  }
-  if (t === "الموقوفين") {
-    const list = (await redis([["SMEMBERS", "muted"]]))[0].result;
-    return list.length ? list.join("\n") : "ما فيه أحد موقوف.";
-  }
-  if (t === "مسح الشخصية") {
-    await redis([["DEL", "persona"]]);
-    return "رجعت للشخصية الأصلية ✅";
-  }
-  return null;
+async function showMenu(to) {
+  const [paused, notifyOff] = await Promise.all([r1(["GET", "paused"]), r1(["GET", "notify_off"])]);
+  await sendList(to, "*لوحة التحكم*\nاختر ما تريد.", "فتح القائمة", [
+    { id: "m_kb", title: "المعلومات المحفوظة", desc: "عرض أو حذف" },
+    { id: "m_learn", title: "تعليمه معلومة", desc: "كيف تضيف شيئاً جديداً" },
+    { id: "m_persona", title: "الشخصية والأسلوب", desc: "عرض أو مسح" },
+    { id: "m_muted", title: "الأرقام الموقوفة", desc: "اضغط رقماً لإعادته" },
+    paused ? { id: "m_resume", title: "تشغيل البوت", desc: "البوت متوقف عن الجميع الآن" } : { id: "m_pause", title: "إيقاف البوت للجميع", desc: "يتجاهل كل الناس" },
+    { id: "m_notify", title: notifyOff ? "تفعيل الإشعارات" : "إيقاف الإشعارات", desc: notifyOff ? "الإشعارات متوقفة الآن" : "إشعار عند كل محادثة جديدة" },
+    { id: "m_help", title: "الأوامر النصية", desc: "قائمة كل الأوامر" },
+  ]);
 }
 
+async function showKb(to) {
+  const kb = await r1(["LRANGE", "kb", "0", "-1"]);
+  if (!kb || !kb.length) return sendText(to, "ما علّمتني شيئاً بعد.\nاكتب: *تعلّم:* ثم المعلومة.");
+  const extra = kb.length > 10 ? `\nيوجد ${kb.length - 10} أخرى، احذفها برقمها: *احذف 11*` : "";
+  return sendList(to, `*المعلومات المحفوظة* (${kb.length})\nاختر واحدة لعرضها أو حذفها.${extra}`, "عرض", kb.map((x, i) => ({ id: `kb_${i}`, title: `${i + 1}. ${x}`, desc: x })));
+}
+
+async function showMuted(to) {
+  const list = await r1(["SMEMBERS", "muted"]);
+  if (!list || !list.length) return sendText(to, "ما فيه أحد موقوف.");
+  return sendList(to, "*الأرقام الموقوفة*\nاضغط رقماً لإعادة تشغيل البوت معه.", "عرض", list.map((n) => ({ id: `unmute_${n}`, title: `+${n}`, desc: "إعادة التشغيل" })));
+}
+
+async function removeKb(i) {
+  const kb = (await r1(["LRANGE", "kb", "0", "-1"])) || [];
+  if (i < 0 || i >= kb.length) return false;
+  kb.splice(i, 1);
+  const cmds = [["DEL", "kb"]];
+  if (kb.length) cmds.push(["RPUSH", "kb", ...kb]);
+  await redis(cmds);
+  return true;
+}
+
+async function ownerAction(to, id) {
+  let m;
+  switch (true) {
+    case id === "m_menu": return showMenu(to);
+    case id === "m_kb": return showKb(to);
+    case id === "m_learn": return sendText(to, "اكتب:\n*تعلّم:* ثم المعلومة\n\nمثال:\n_تعلّم: أرد على الرسائل بعد الساعة 5 مساءً_");
+    case id === "m_persona": {
+      const p = await r1(["GET", "persona"]);
+      return sendButtons(to, p ? `*الشخصية الحالية*\n${p}\n\nلتغييرها اكتب: *الشخصية: ...*` : "الشخصية الأصلية (هادئ، قليل الكلام، ذو هيبة).\n\nلتعديلها اكتب: *الشخصية: ...*", [
+        { id: "m_persona_clear", title: "مسح الشخصية" }, { id: "m_menu", title: "رجوع" },
+      ]);
+    }
+    case id === "m_persona_clear": await r1(["DEL", "persona"]); return sendText(to, "رجعت للأصل ✅");
+    case id === "m_muted": return showMuted(to);
+    case id === "m_pause": await r1(["SET", "paused", "1"]); return sendText(to, "البوت متوقف عن الجميع ⛔\nأرسل *تشغيل* لإعادته.");
+    case id === "m_resume": await r1(["DEL", "paused"]); return sendText(to, "البوت يعمل ✅");
+    case id === "m_notify": {
+      const off = await r1(["GET", "notify_off"]);
+      if (off) await r1(["DEL", "notify_off"]); else await r1(["SET", "notify_off", "1"]);
+      return sendText(to, off ? "الإشعارات مفعّلة ✅" : "الإشعارات متوقفة ⛔");
+    }
+    case id === "m_help": return sendText(to, HELP);
+    case !!(m = id.match(/^kb_(\d+)$/)): {
+      const kb = (await r1(["LRANGE", "kb", "0", "-1"])) || [];
+      const i = +m[1];
+      if (!kb[i]) return sendText(to, "غير موجودة.");
+      return sendButtons(to, `*${i + 1}.* ${kb[i]}`, [{ id: `delok_${i}`, title: "حذف" }, { id: "m_kb", title: "رجوع" }]);
+    }
+    case !!(m = id.match(/^delok_(\d+)$/)): return sendText(to, (await removeKb(+m[1])) ? "انحذفت 🗑️" : "غير موجودة.");
+    case !!(m = id.match(/^mute_(\d+)$/)): await r1(["SADD", "muted", m[1]]); return sendText(to, `أوقفت البوت عن +${m[1]} ⛔`);
+    case !!(m = id.match(/^unmute_(\d+)$/)): await r1(["SREM", "muted", m[1]]); return sendText(to, `رجّعت البوت مع +${m[1]} ✅`);
+  }
+}
+
+const NEEDS_REDIS = /^(تعلّم|تعلم|المعلومات|احذف|حذف|الشخصية|الأسلوب|الاسلوب|مسح الشخصية|اوقف|أوقف|شغل|شغّل|الموقوفين|ايقاف|إيقاف|تشغيل|اشعارات|إشعارات|قائمة)/;
+
+// يرجع true إذا كانت الرسالة أمراً وتمت معالجتها
+async function ownerText(to, text) {
+  const t = text.trim();
+  let m;
+  if (/^(مساعدة|الاوامر|الأوامر)$/.test(t)) { await sendText(to, HELP); return true; }
+  if (!NEEDS_REDIS.test(t)) return false;
+  if (!UPSTASH_REDIS_REST_URL) { await sendText(to, "Upstash غير مربوط. أضف UPSTASH_REDIS_REST_URL و UPSTASH_REDIS_REST_TOKEN في Vercel."); return true; }
+
+  if (/^(قائمة|القائمة|menu)$/i.test(t)) { await showMenu(to); return true; }
+  if ((m = t.match(/^(?:تعلّم|تعلم)\s*[:：]?\s*([\s\S]+)/))) { await r1(["RPUSH", "kb", m[1].trim()]); await sendText(to, "حُفظت ✅"); return true; }
+  if (/^(المعلومات|قائمة المعلومات)$/.test(t)) { await showKb(to); return true; }
+  if ((m = t.match(/^(?:احذف|حذف)\s+(\d+)$/))) { await sendText(to, (await removeKb(+m[1] - 1)) ? "انحذفت 🗑️" : "الرقم غير موجود."); return true; }
+  if ((m = t.match(/^(?:الشخصية|الأسلوب|الاسلوب)\s*[:：]\s*([\s\S]+)/))) { await r1(["SET", "persona", m[1].trim()]); await sendText(to, "تم تغيير الشخصية ✅"); return true; }
+  if (t === "مسح الشخصية") { await r1(["DEL", "persona"]); await sendText(to, "رجعت للأصل ✅"); return true; }
+  if ((m = t.match(/^(?:اوقف|أوقف)\s+(\+?[\d\s-]{7,})$/))) { const n = normNum(m[1]); await r1(["SADD", "muted", n]); await sendText(to, `أوقفت البوت عن +${n} ⛔`); return true; }
+  if ((m = t.match(/^(?:شغل|شغّل)\s+(\+?[\d\s-]{7,})$/))) { const n = normNum(m[1]); await r1(["SREM", "muted", n]); await sendText(to, `رجّعت البوت مع +${n} ✅`); return true; }
+  if (t === "الموقوفين") { await showMuted(to); return true; }
+  if (/^(ايقاف|إيقاف)$/.test(t)) { await ownerAction(to, "m_pause"); return true; }
+  if (t === "تشغيل") { await ownerAction(to, "m_resume"); return true; }
+  if ((m = t.match(/^(?:اشعارات|إشعارات)\s+(تشغيل|ايقاف|إيقاف)$/))) {
+    if (m[1] === "تشغيل") await r1(["DEL", "notify_off"]); else await r1(["SET", "notify_off", "1"]);
+    await sendText(to, m[1] === "تشغيل" ? "الإشعارات مفعّلة ✅" : "الإشعارات متوقفة ⛔");
+    return true;
+  }
+  return false;
+}
+
+/* ---------- إشعار المالك ---------- */
+async function notifyOwners(from, name, inText, reply) {
+  if (!OWNERS.length || !UPSTASH_REDIS_REST_URL) return;
+  if (await r1(["GET", "notify_off"])) return;
+  if ((await r1(["SET", `notified:${from}`, "1", "NX", "EX", "1800"])) !== "OK") return;
+  const body = `*محادثة جديدة*\n${name ? name + " — " : ""}+${from}\n\n"${clip(inText, 200)}"\n\n*رد البوت:*\n${clip(reply, 250)}`;
+  for (const o of OWNERS) await sendButtons(o, body, [{ id: `mute_${from}`, title: "إيقاف البوت عنه" }]);
+}
+
+/* ---------- المحادثة ---------- */
+async function chat(from, msg, name, isOwner) {
+  if (!isOwner) {
+    if (await r1(["GET", "paused"])) return;
+    if ((await r1(["SISMEMBER", "muted", from])) === 1) return;
+  }
+  await markReadTyping(msg.id);
+
+  let parts, saved, inText;
+  if (msg.type === "text") {
+    inText = msg.text.body; parts = [{ text: inText }]; saved = inText;
+  } else if (msg.type === "audio" || msg.type === "image") {
+    const media = await fetchMedia(msg[msg.type].id);
+    if (!media || media.tooBig) return sendText(from, "ما استطعت فتحها. أرسلها نصاً.");
+    const cap = msg.image?.caption || "";
+    parts = [
+      { inline_data: { mime_type: media.mime || msg[msg.type].mime_type, data: media.data } },
+      { text: msg.type === "audio" ? "(رسالة صوتية من الشخص، افهمها وردّ على محتواها)" : cap || "(صورة من الشخص، افهمها وردّ عليها)" },
+    ];
+    inText = msg.type === "audio" ? "[رسالة صوتية]" : `[صورة] ${cap}`.trim();
+    saved = inText;
+  } else {
+    return sendText(from, "أستقبل النص والصوت والصور فقط.");
+  }
+
+  const history = await getHistory(from);
+  const system = await buildSystem(history.length === 0);
+  const raw = await askGemini(system, history, parts);
+  const reply = waFormat(raw || "تعذّر الرد الآن. أعد المحاولة بعد قليل.");
+  await sendText(from, reply);
+  if (raw) await saveTurn(from, saved, reply);
+  if (!isOwner) await notifyOwners(from, name, inText, reply);
+}
+
+/* ---------- المدخل ---------- */
 module.exports = async (req, res) => {
   if (req.method === "GET") {
     const q = req.query;
-    if (q["hub.mode"] === "subscribe" && q["hub.verify_token"] === VERIFY_TOKEN) {
-      return res.status(200).send(q["hub.challenge"]);
-    }
+    if (q["hub.mode"] === "subscribe" && q["hub.verify_token"] === VERIFY_TOKEN) return res.status(200).send(q["hub.challenge"]);
     return res.status(403).send("Forbidden");
   }
   if (req.method !== "POST") return res.status(405).end();
@@ -164,32 +300,20 @@ module.exports = async (req, res) => {
     if (!msg || value?.metadata?.phone_number_id !== PHONE_NUMBER_ID) return res.status(200).end();
     if (await isDuplicate(msg.id)) return res.status(200).end();
 
-    const from = msg.from;
-    if (msg.type !== "text") {
-      await sendWhatsApp(from, "حياك الله، حالياً أقدر أرد على الرسائل النصية فقط. اكتب لي سؤالك 🌹");
+    const from = digits(msg.from);
+    const isOwner = OWNERS.includes(from);
+    const name = value?.contacts?.[0]?.profile?.name || "";
+
+    if (msg.type === "interactive") {
+      if (isOwner) {
+        const id = msg.interactive?.button_reply?.id || msg.interactive?.list_reply?.id;
+        if (id) await ownerAction(from, id);
+      }
       return res.status(200).end();
     }
+    if (isOwner && msg.type === "text" && (await ownerText(from, msg.text.body))) return res.status(200).end();
 
-    const text = msg.text.body;
-    const isOwner = OWNERS.includes(from.replace(/\D/g, ""));
-
-    if (!isOwner) {
-      const mu = await redis([["SISMEMBER", "muted", from.replace(/\D/g, "")]]);
-      if (mu && mu[0].result === 1) return res.status(200).end();
-    }
-
-    if (isOwner) {
-      const cmdReply = await ownerCommand(text);
-      if (cmdReply) {
-        await sendWhatsApp(from, cmdReply);
-        return res.status(200).end();
-      }
-    }
-
-    const [system, history] = await Promise.all([buildSystemPrompt(), getHistory(from)]);
-    const reply = (await askGemini(system, history, text)) || "عذراً، صار عندي خلل بسيط. جرّب ترسل رسالتك مرة ثانية.";
-    await sendWhatsApp(from, reply);
-    await saveTurn(from, text, reply);
+    await chat(from, msg, name, isOwner);
   } catch (e) {
     console.error(e);
   }
