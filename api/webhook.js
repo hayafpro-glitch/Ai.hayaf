@@ -14,7 +14,7 @@ const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash";
 const GRAPH = `https://graph.facebook.com/${process.env.GRAPH_VERSION || "v21.0"}`;
 const digits = (s) => String(s || "").replace(/\D/g, "");
 const OWNERS = (process.env.OWNER_NUMBERS || "").split(",").map(digits).filter(Boolean);
-const MAX_TURNS = 10;
+const MAX_TURNS = 20;
 const SIGNATURE = (process.env.SIGNATURE || "مساعد هياف").slice(0, 58); // توقيع الرسائل
 const clip = (s, n) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
 
