@@ -15,7 +15,7 @@ const GRAPH = `https://graph.facebook.com/${process.env.GRAPH_VERSION || "v21.0"
 const digits = (s) => String(s || "").replace(/\D/g, "");
 const OWNERS = (process.env.OWNER_NUMBERS || "").split(",").map(digits).filter(Boolean);
 const MAX_TURNS = 10;
-const SIGNATURE = (process.env.SIGNATURE || "هـيـاف").slice(0, 58); // توقيع الرسائل
+const SIGNATURE = (process.env.SIGNATURE || "مساعد هياف").slice(0, 58); // توقيع الرسائل
 const clip = (s, n) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
 
 /* ---------- Redis (Upstash REST) ---------- */
@@ -45,7 +45,7 @@ async function wa(payload) {
   if (!r.ok) { console.error("WhatsApp error:", JSON.stringify(data)); return { ok: false, error: data?.error }; }
   return { ok: true, id: data?.messages?.[0]?.id };
 }
-const sendText = (to, body) => wa({ to, type: "text", text: { body: `${clip(body, 3900)}\n\n_${SIGNATURE}_` } });
+const sendText = (to, body) => wa({ to, type: "text", text: { body: `${clip(body, 3900)}` } });
 const sendButtons = (to, body, buttons) =>
   wa({
     to, type: "interactive",
