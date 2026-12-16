@@ -55,17 +55,27 @@ const sendButtons = (to, body, buttons) =>
   });
 const sendList = (to, body, btn, rows) => {
   const sections = rows.length && rows[0].rows ? rows : [{ title: "الخيارات", rows }];
+  // WhatsApp limits the TOTAL rows across all sections to 10 (not 10 per section).
+  let remaining = 10;
+  const safeSections = [];
+  for (const sc of sections) {
+    if (remaining <= 0) break;
+    const safeRows = (sc.rows || []).slice(0, remaining).map((r) => ({
+      id: String(r.id).slice(0, 200),
+      title: clip(String(r.title || "خيار"), 24),
+      description: r.desc ? clip(String(r.desc), 72) : undefined,
+    }));
+    if (safeRows.length) {
+      safeSections.push({ title: clip(String(sc.title || "الخيارات"), 24), rows: safeRows });
+      remaining -= safeRows.length;
+    }
+  }
+  if (!safeSections.length) return sendText(to, "لا توجد خيارات متاحة حالياً.");
   return wa({
     to, type: "interactive",
     interactive: {
       type: "list", body: { text: clip(body, 1000) },
-      action: {
-        button: clip(btn, 20),
-        sections: sections.map((sc) => ({
-          title: clip(sc.title, 24),
-          rows: sc.rows.slice(0, 10).map((r) => ({ id: r.id, title: clip(r.title, 24), description: r.desc ? clip(r.desc, 72) : undefined })),
-        })),
-      },
+      action: { button: clip(btn, 20), sections: safeSections },
     },
   });
 };
@@ -218,7 +228,6 @@ async function showMenu(to) {
       { id: "m_away", title: "🌙 وضع الغياب", desc: "ساعات عدم التوفر" },
       paused ? { id: "m_resume", title: "▶️ تشغيل البوت", desc: "البوت متوقف عن الجميع الآن" } : { id: "m_pause", title: "⏸️ إيقاف البوت للجميع", desc: "يتجاهل كل الناس مؤقتاً" },
       { id: "m_notify", title: notifyOff ? "🔔 تفعيل الإشعارات" : "🔕 إيقاف الإشعارات", desc: notifyOff ? "الإشعارات متوقفة الآن" : "إشعار عند كل محادثة جديدة" },
-      { id: "m_help", title: "📖 الأوامر النصية", desc: "قائمة بكل الأوامر" },
     ] },
   ]);
 }
