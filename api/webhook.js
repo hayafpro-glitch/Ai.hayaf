@@ -53,24 +53,30 @@ const sendButtons = (to, body, buttons) =>
       action: { buttons: buttons.slice(0, 3).map((b) => ({ type: "reply", reply: { id: b.id, title: clip(b.title, 20) } })) },
     },
   });
-const sendList = (to, body, btn, rows) =>
-  wa({
+const sendList = (to, body, btn, rows) => {
+  const sections = rows.length && rows[0].rows ? rows : [{ title: "الخيارات", rows }];
+  return wa({
     to, type: "interactive",
     interactive: {
       type: "list", body: { text: clip(body, 1000) },
       action: {
         button: clip(btn, 20),
-        sections: [{ title: "الخيارات", rows: rows.slice(0, 10).map((r) => ({ id: r.id, title: clip(r.title, 24), description: r.desc ? clip(r.desc, 72) : undefined })) }],
+        sections: sections.map((sc) => ({
+          title: clip(sc.title, 24),
+          rows: sc.rows.slice(0, 10).map((r) => ({ id: r.id, title: clip(r.title, 24), description: r.desc ? clip(r.desc, 72) : undefined })),
+        })),
       },
     },
   });
+};
 const markReadTyping = (id) => wa({ status: "read", message_id: id, typing_indicator: { type: "text" } });
 
 function waFormat(t) {
   return t
     .replace(/\*\*(.+?)\*\*/gs, "*$1*")
     .replace(/^#{1,6}\s*(.+)$/gm, "*$1*")
-    .replace(/^\s*\*\s+/gm, "- ")
+    .replace(/^[ \t]*(?:-{3,}|_{3,}|\*{3,})[ \t]*$/gm, "━━━━━━━━━━")
+    .replace(/^[ \t]*\*[ \t]+/gm, "- ")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 }
@@ -142,46 +148,42 @@ async function saveTurn(from, userText, botText) {
 }
 
 /* ---------- لوحة التحكم (للمالك فقط) ---------- */
-const HELP = `*أوامر التحكم*
+const HELP = `*📖 أوامر التحكم*
+━━━━━━━━━━
 
-- *قائمة* ← لوحة الأزرار
+*📚 التعليم والأسلوب*
 - *تعلّم: ...* ← يحفظ معلومة
 - *المعلومات* ← المحفوظ
 - *احذف 3* ← يحذف رقم 3
 - *الشخصية: ...* ← يغيّر أسلوبه
 - *مسح الشخصية* ← يرجعها للأصل
-- *اوقف 967...* ← يتجاهل رقماً
-- *شغّل 967...* ← يرجّعه
-- *الموقوفين* ← القائمة
-- *ملاحظة 967...: نص* ← ملاحظة عن شخص
-- *ملاحظة 967...* ← تعرضها
-- *احذف ملاحظة 967...* ← تحذفها
-- *الملاحظات* ← كل الملاحظات
-- *تفاعل تشغيل* / *تفاعل ايقاف* ← التفاعل بالإيموجي
+- *اختصار سعر، اسعار: نص* ← رد جاهز
+- *الاختصارات* / *احذف اختصار سعر*
+- *تفاعل تشغيل* / *تفاعل ايقاف*
+
+*👥 الأشخاص*
 - *اسم 967...: أبو سالم* ← الاسم الذي يناديه به
-- *الأسماء* ← الأسماء المحفوظة
-- *احذف اسم 967...* ← تحذفه
+- *الأسماء* / *احذف اسم 967...*
 - _أو شارك بطاقة اتصال من جوالك للبوت فيحفظ الاسم والرقم_
 - *فئة 967...: عائلة* ← يضع شخصاً في فئة
 - *اسلوب فئة عائلة: ...* ← أسلوب الفئة
-- *الفئات* ← عرضها
-- *احذف فئة عائلة* ← تحذف الفئة
-- *احذف فئة 967...* ← تخرج شخصاً منها
-- *اختصار سعر، اسعار: نص* ← رد جاهز
-- *الاختصارات* ← عرضها
-- *احذف اختصار سعر* ← تحذفه
+- *الفئات* / *احذف فئة عائلة* / *احذف فئة 967...*
+- *ملاحظة 967...: نص* ← ملاحظة عن شخص
+- *ملاحظة 967...* / *الملاحظات* / *احذف ملاحظة 967...*
 - *ملخص 967...* ← خلاصة محادثته
-- *غياب 23:00-07:00* ← يحدد فترة الغياب
-- *غياب رسالة: ...* ← رسالة الغياب
-- *غياب صمت* ← لا يرد وقت الغياب
-- *غياب ايقاف* ← يلغي الغياب
-- *غياب* ← الحالة
+
+*💬 التواصل*
 - *رد 967...: نص* ← ترد على شخص بنفسك
 - *انهاء 967...* ← ترجّعه للبوت
+- _أسهل طريقة: اسحب أي إشعار وردّ عليه._
+
+*⚙️ التحكم*
+- *قائمة* ← لوحة الأزرار
+- *اوقف 967...* / *شغّل 967...* / *الموقوفين*
 - *ايقاف* / *تشغيل* ← للجميع
 - *اشعارات تشغيل* / *اشعارات ايقاف*
-
-_وأسهل طريقة للرد: اسحب أي إشعار وردّ عليه._`;
+- *غياب 23:00-07:00* ← فترة الغياب
+- *غياب رسالة: ...* / *غياب صمت* / *غياب ايقاف* / *غياب*`;
 
 function normNum(x) {
   let d = digits(x);
@@ -192,18 +194,25 @@ function normNum(x) {
 }
 
 async function showMenu(to) {
-  const [paused, notifyOff] = await Promise.all([r1(["GET", "paused"]), r1(["GET", "notify_off"])]);
-  await sendList(to, "*لوحة التحكم*\nاختر ما تريد.", "فتح القائمة", [
-    { id: "m_kb", title: "المعلومات المحفوظة", desc: "عرض أو حذف" },
-    { id: "m_persona", title: "الشخصية والأسلوب", desc: "عرض أو مسح" },
-    { id: "m_notes", title: "ملاحظات الأشخاص", desc: "أسلوب خاص مع كل شخص" },
-    { id: "m_cats", title: "فئات الأشخاص", desc: "عائلة، أصدقاء، عملاء..." },
-    { id: "m_shortcuts", title: "الردود الجاهزة", desc: "كلمة ← رد ثابت" },
-    { id: "m_away", title: "وضع الغياب", desc: "ساعات عدم التوفر" },
-    { id: "m_muted", title: "الأرقام الموقوفة", desc: "اضغط رقماً لإعادته" },
-    paused ? { id: "m_resume", title: "تشغيل البوت", desc: "البوت متوقف عن الجميع الآن" } : { id: "m_pause", title: "إيقاف البوت للجميع", desc: "يتجاهل كل الناس" },
-    { id: "m_notify", title: notifyOff ? "تفعيل الإشعارات" : "إيقاف الإشعارات", desc: notifyOff ? "الإشعارات متوقفة الآن" : "إشعار عند كل محادثة جديدة" },
-    { id: "m_help", title: "الأوامر النصية", desc: "قائمة كل الأوامر" },
+  const [paused, notifyOff, away] = await Promise.all([r1(["GET", "paused"]), r1(["GET", "notify_off"]), getAway()]);
+  const status = `البوت: ${paused ? "متوقف ⛔" : "يعمل ✅"}\nالإشعارات: ${notifyOff ? "متوقفة 🔕" : "مفعّلة 🔔"}\nالغياب: ${away ? `${fmtT(away.s)} ← ${fmtT(away.e)} 🌙` : "غير مفعّل"}`;
+  await sendList(to, `*🎛️ لوحة التحكم*\n━━━━━━━━━━\n${status}\n━━━━━━━━━━\nاختر القسم الذي تريده.`, "فتح القائمة", [
+    { title: "📚 المعرفة والأسلوب", rows: [
+      { id: "m_kb", title: "📌 المعلومات المحفوظة", desc: "ما علّمته للبوت: عرض أو حذف" },
+      { id: "m_persona", title: "🎭 الشخصية والأسلوب", desc: "كيف يتكلم: عرض أو مسح" },
+      { id: "m_shortcuts", title: "⚡ الردود الجاهزة", desc: "كلمة معيّنة ← رد ثابت فوري" },
+    ] },
+    { title: "👥 الأشخاص", rows: [
+      { id: "m_notes", title: "📝 ملاحظات الأشخاص", desc: "أسلوب خاص مع كل شخص" },
+      { id: "m_cats", title: "🏷️ فئات الأشخاص", desc: "عائلة، أصدقاء، عملاء..." },
+      { id: "m_muted", title: "🚫 الأرقام الموقوفة", desc: "اضغط رقماً لإعادته" },
+    ] },
+    { title: "⚙️ التحكم", rows: [
+      { id: "m_away", title: "🌙 وضع الغياب", desc: "ساعات عدم التوفر" },
+      paused ? { id: "m_resume", title: "▶️ تشغيل البوت", desc: "البوت متوقف عن الجميع الآن" } : { id: "m_pause", title: "⏸️ إيقاف البوت للجميع", desc: "يتجاهل كل الناس مؤقتاً" },
+      { id: "m_notify", title: notifyOff ? "🔔 تفعيل الإشعارات" : "🔕 إيقاف الإشعارات", desc: notifyOff ? "الإشعارات متوقفة الآن" : "إشعار عند كل محادثة جديدة" },
+      { id: "m_help", title: "📖 الأوامر النصية", desc: "قائمة بكل الأوامر" },
+    ] },
   ]);
 }
 
@@ -277,8 +286,8 @@ async function summarize(to, num) {
 async function autoMute(from, name, reason) {
   await r1(["SADD", "muted", from]);
   if (!OWNERS.length) return;
-  const body = `*أوقفت البوت تلقائياً*\n${name ? name + " — " : ""}+${from}\nالسبب: ${reason}`;
-  await sendToOwners(from, body, [{ id: `unmute_${from}`, title: "إرجاعه" }]);
+  const body = `🚫 *أوقفت البوت تلقائياً*\n👤 ${name || "بدون اسم"}\n📞 +${from}\n📋 السبب: ${reason}`;
+  await sendToOwners(from, body, [{ id: `unmute_${from}`, title: "↩️ إرجاعه" }]);
 }
 
 /* ---------- الغياب والملاحظات ---------- */
@@ -301,7 +310,7 @@ async function awayStatus(to) {
   const a = await getAway();
   if (!a) return sendText(to, "وضع الغياب غير مفعّل.\nلتفعيله اكتب: *غياب 23:00-07:00*");
   return sendButtons(to, `*وضع الغياب*\nالفترة: ${fmtT(a.s)} ← ${fmtT(a.e)} (UTC${UTC_OFFSET >= 0 ? "+" : ""}${UTC_OFFSET})\nالنمط: ${a.mode === "silent" ? "صمت (لا يرد)" : "رسالة ثابتة"}\n${a.mode === "silent" ? "" : `الرسالة: ${a.text || DEFAULT_AWAY_TEXT}`}`, [
-    { id: "m_away_off", title: "إيقاف الغياب" }, { id: "m_menu", title: "رجوع" },
+    { id: "m_away_off", title: "⏹️ إيقاف الغياب" }, { id: "m_menu", title: "↩️ رجوع" },
   ]);
 }
 
@@ -322,7 +331,7 @@ async function ownerAction(to, id) {
     case id === "m_persona": {
       const p = await r1(["GET", "persona"]);
       return sendButtons(to, p ? `*الشخصية الحالية*\n${p}\n\nلتغييرها اكتب: *الشخصية: ...*` : "الشخصية الأصلية (هادئ، قليل الكلام، ذو هيبة).\n\nلتعديلها اكتب: *الشخصية: ...*", [
-        { id: "m_persona_clear", title: "مسح الشخصية" }, { id: "m_menu", title: "رجوع" },
+        { id: "m_persona_clear", title: "🧹 مسح الشخصية" }, { id: "m_menu", title: "↩️ رجوع" },
       ]);
     }
     case id === "m_persona_clear": await r1(["DEL", "persona"]); return sendText(to, "رجعت للأصل ✅");
@@ -341,7 +350,7 @@ async function ownerAction(to, id) {
     case !!(m = id.match(/^sc_(.+)$/s)): {
       const v = await r1(["HGET", "sc", m[1]]);
       if (!v) return sendText(to, "غير موجود.");
-      return sendButtons(to, `*${m[1]}*\n${v}`, [{ id: `scdel_${m[1]}`, title: "حذف" }, { id: "m_shortcuts", title: "رجوع" }]);
+      return sendButtons(to, `*${m[1]}*\n${v}`, [{ id: `scdel_${m[1]}`, title: "🗑️ حذف" }, { id: "m_shortcuts", title: "↩️ رجوع" }]);
     }
     case !!(m = id.match(/^scdel_(.+)$/s)): await r1(["HDEL", "sc", m[1]]); return sendText(to, "انحذف 🗑️");
     case id === "m_away": return awayStatus(to);
@@ -349,14 +358,14 @@ async function ownerAction(to, id) {
     case !!(m = id.match(/^note_(\d+)$/)): {
       const n = await r1(["HGET", "notes", m[1]]);
       if (!n) return sendText(to, "غير موجودة.");
-      return sendButtons(to, `*+${m[1]}*\n${n}`, [{ id: `notedel_${m[1]}`, title: "حذف" }, { id: "m_notes", title: "رجوع" }]);
+      return sendButtons(to, `*+${m[1]}*\n${n}`, [{ id: `notedel_${m[1]}`, title: "🗑️ حذف" }, { id: "m_notes", title: "↩️ رجوع" }]);
     }
     case !!(m = id.match(/^notedel_(\d+)$/)): await r1(["HDEL", "notes", m[1]]); return sendText(to, "انحذفت 🗑️");
     case !!(m = id.match(/^kb_(\d+)$/)): {
       const kb = (await r1(["LRANGE", "kb", "0", "-1"])) || [];
       const i = +m[1];
       if (!kb[i]) return sendText(to, "غير موجودة.");
-      return sendButtons(to, `*${i + 1}.* ${kb[i]}`, [{ id: `delok_${i}`, title: "حذف" }, { id: "m_kb", title: "رجوع" }]);
+      return sendButtons(to, `*${i + 1}.* ${kb[i]}`, [{ id: `delok_${i}`, title: "🗑️ حذف" }, { id: "m_kb", title: "↩️ رجوع" }]);
     }
     case !!(m = id.match(/^delok_(\d+)$/)): return sendText(to, (await removeKb(+m[1])) ? "انحذفت 🗑️" : "غير موجودة.");
     case !!(m = id.match(/^release_(\d+)$/)): await r1(["DEL", `human:${m[1]}`]); return sendText(to, `رجّعت البوت مع +${m[1]} ✅`);
@@ -473,22 +482,22 @@ async function notifyOwners(from, name, inText, reply) {
   if (!OWNERS.length || !UPSTASH_REDIS_REST_URL) return;
   if (await r1(["GET", "notify_off"])) return;
   if ((await r1(["SET", `notified:${from}`, "1", "NX", "EX", "1800"])) !== "OK") return;
-  const body = `*محادثة جديدة*\n${name ? name + " — " : ""}+${from}\n\n"${clip(inText, 200)}"\n\n*رد البوت:*\n${clip(reply, 250)}`;
-  await sendToOwners(from, body, [{ id: `mute_${from}`, title: "إيقاف البوت عنه" }]);
+  const body = `📩 *محادثة جديدة*\n👤 ${name || "بدون اسم"}\n📞 +${from}\n━━━━━━━━━━\n💬 "${clip(inText, 200)}"\n\n🤖 *رد البوت:*\n${clip(reply, 250)}`;
+  await sendToOwners(from, body, [{ id: `mute_${from}`, title: "🚫 إيقاف البوت عنه" }]);
 }
 
 // نقل فوري لرسالة تحتاج هياف (يعمل حتى لو الإشعارات متوقفة)
 async function relayToOwners(from, name, inText) {
   if (!OWNERS.length) return;
   await r1(["SET", `notified:${from}`, "1", "EX", "1800"]);
-  const body = `*رسالة تحتاج انتباهك*\n${name ? name + " — " : ""}+${from}\n\n"${clip(inText, 600)}"`;
-  await sendToOwners(from, body, [{ id: `mute_${from}`, title: "إيقاف البوت عنه" }]);
+  const body = `🔔 *رسالة تحتاج انتباهك*\n👤 ${name || "بدون اسم"}\n📞 +${from}\n━━━━━━━━━━\n💬 "${clip(inText, 600)}"`;
+  await sendToOwners(from, body, [{ id: `mute_${from}`, title: "🚫 إيقاف البوت عنه" }]);
 }
 
 // رسالة عميل أثناء تدخّلك اليدوي: تصلك مباشرة بدون رد من البوت
 async function forwardHuman(from, name, inText) {
-  const body = `*${name ? name + " — " : ""}+${from}*\n\n"${clip(inText, 600)}"`;
-  await sendToOwners(from, body, [{ id: `release_${from}`, title: "إرجاع للبوت" }]);
+  const body = `💬 *${name || "بدون اسم"}* — +${from}\n━━━━━━━━━━\n"${clip(inText, 600)}"`;
+  await sendToOwners(from, body, [{ id: `release_${from}`, title: "🤖 إرجاع للبوت" }]);
 }
 
 // المالك يرد بنفسه على عميل
@@ -498,7 +507,7 @@ async function ownerReplyTo(owner, target, text) {
     return sendText(owner, r.error?.code === 131047 ? "تعذّر الإرسال: مرّت 24 ساعة على آخر رسالة منه." : "تعذّر الإرسال، تأكد من الرقم.");
   }
   await r1(["SET", `human:${target}`, "1", "EX", String(HUMAN_TTL)]);
-  return sendButtons(owner, `أُرسلت إلى +${target} ✅\nالبوت متوقف معه ساعتين.`, [{ id: `release_${target}`, title: "إرجاع للبوت" }]);
+  return sendButtons(owner, `أُرسلت إلى +${target} ✅\nالبوت متوقف معه ساعتين.`, [{ id: `release_${target}`, title: "🤖 إرجاع للبوت" }]);
 }
 
 // حد الرسائل لكل رقم
@@ -520,6 +529,29 @@ async function rateLimited(from, name) {
 }
 
 /* ---------- المحادثة ---------- */
+/* ---------- التفاعل بالإيموجي (بحذر) ---------- */
+const ALLOWED_REACT = ["👍", "🤝", "🙏", "🫡", "❤", "😂", "👌", "✅", "😊", "🌹"];
+const ACK_RE = /^(?:شكرا|شكرا لك|شكرا جزيلا|مشكور|مشكوره|تسلم|تسلمين|يسلمو|يعطيك العافيه|الله يعطيك العافيه|الله يعافيك|الله يسلمك|الله يحفظك|الله يوفقك|الله يبارك فيك|جزاك الله خير|جزاك الله خيرا|بارك الله فيك|تمام|تمام التمام|اوكي|اوك|ok|okay|حاضر|ابشر|ماشي|طيب|زين|خلاص|امين|مع السلامه|في امان الله|باي|bye|thanks|thank you|thx|هه+|ههه+|هاها+|lol)(?:\s+(?:يا\s+)?\S+){0,2}$/;
+const QUESTION_WORDS = ["كيف", "ليش", "لماذا", "وش", "ايش", "متى", "وين", "فين", "كم", "هل", "ماذا", "من", "ليه", "شو"];
+
+function isAck(text) {
+  const raw = String(text || "").trim();
+  if (!raw || raw.length > 30 || /[؟?]/.test(raw)) return false;
+  if (/^[\p{Extended_Pictographic}\u200d\ufe0f\s]{1,12}$/u.test(raw)) return true; // إيموجي فقط
+  const nt = normAr(raw.replace(/[^\p{L}\p{N}\s]/gu, " ")).replace(/\s+/g, " ").trim();
+  if (!nt || nt.split(" ").some((w) => QUESTION_WORDS.includes(w))) return false;
+  return ACK_RE.test(nt);
+}
+
+function pickEmoji(text, modelEmoji) {
+  if (ALLOWED_REACT.includes(String(modelEmoji).replace(/\ufe0f/g, ""))) return modelEmoji;
+  const nt = normAr(String(text || ""));
+  if (/شكر|مشكور|جزاك|بارك|يعطيك|تسلم|يسلمو|يعافيك/.test(nt)) return "🙏";
+  if (/سلامه|امان الله|باي|bye/.test(nt)) return "🫡";
+  if (/^ه{2,}|هاها|lol/.test(nt)) return "😂";
+  return "👍";
+}
+
 const labelOf = (msg) => {
   const m = msg[msg.type] || {};
   switch (msg.type) {
@@ -599,9 +631,18 @@ async function chat(from, msg, name, isOwner) {
     await r1(["EXPIRE", `strikes:${from}`, "86400"]);
     if (strikes >= 3) return autoMute(from, name, "رسائل مزعجة متكررة");
   }
+  const strip = (x) => waFormat(String(x || "").replace(/\[\[(?:نقل|ازعاج)\]\]/g, "").replace(/\[\[تفاعل[^\]]*\]\]/g, ""));
   const rm = raw && raw.match(/\[\[تفاعل\s*[:：]\s*([^\]\s]{1,8})\s*\]\]/);
-  const emoji = rm && /\p{Extended_Pictographic}/u.test(rm[1]) ? rm[1] : null;
-  let reply = waFormat((raw || "تعذّر الرد الآن. أعد المحاولة بعد قليل.").replace(/\[\[(?:نقل|ازعاج)\]\]/g, "").replace(/\[\[تفاعل[^\]]*\]\]/g, ""));
+  const tagEmoji = rm && /\p{Extended_Pictographic}/u.test(rm[1]) ? rm[1] : null;
+  const ack = msg.type === "text" && history.length > 0 && isAck(msg.text.body);
+  const reactOff = tagEmoji && ack ? await r1(["GET", "react_off"]) : null;
+  const emoji = tagEmoji && ack && !reactOff ? pickEmoji(msg.text.body, tagEmoji) : null;
+  let reply = strip(raw || "تعذّر الرد الآن. أعد المحاولة بعد قليل.");
+  if (!reply && rm && !emoji) {
+    // التفاعل غير مناسب هنا: نطلب رداً نصياً بدلاً منه
+    const again = await askGemini(system + "\nلا تستخدم وسم التفاعل في هذا الرد. اكتب رداً نصياً مناسباً.", history, parts);
+    reply = strip(again);
+  }
   if (emoji) {
     await wa({ to: from, type: "reaction", reaction: { message_id: msg.id, emoji } });
     if (!reply) {
@@ -609,7 +650,7 @@ async function chat(from, msg, name, isOwner) {
       return;
     }
   }
-  if (!reply) reply = "تمام.";
+  if (!reply) reply = "وصلتني رسالتك.";
   await sendText(from, reply);
   if (raw) await saveTurn(from, saved, reply);
   if (!isOwner) {
