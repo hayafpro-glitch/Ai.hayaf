@@ -104,13 +104,14 @@ async function askGemini(system, history, parts) {
 }
 
 async function buildSystem(isFirst, from, name, saved) {
-  const [persona, kb, note, cat] = await Promise.all([
-    r1(["GET", "persona"]), r1(["LRANGE", "kb", "0", "-1"]), r1(["HGET", "notes", from]), r1(["HGET", "cat", from]),
+  const [persona, kb, note, cat, reactOff] = await Promise.all([
+    r1(["GET", "persona"]), r1(["LRANGE", "kb", "0", "-1"]), r1(["HGET", "notes", from]), r1(["HGET", "cat", from]), r1(["GET", "react_off"]),
   ]);
   const catStyle = cat ? await r1(["HGET", "catstyle", cat]) : null;
   let p = BASE_PROMPT;
   if (persona) p += `\nتعليمات إضافية من هياف عن شخصيتك وأسلوبك (لها الأولوية):\n${persona}\n`;
   if (kb && kb.length) p += `\nمعلومات علّمك إياها هياف:\n${kb.map((x) => "- " + x).join("\n")}\n`;
+  if (reactOff) p += "\nالتفاعل بالإيموجي معطّل: لا تستخدم وسم [[تفاعل:...]] أبداً، واكتب رداً نصياً قصيراً بدلاً منه.\n";
   const clean = (x) => String(x || "").replace(/[\r\n"\\]/g, " ").trim().slice(0, 40);
   const savedName = clean(saved), safeName = clean(name);
   if (savedName) p += `\nالاسم الذي حدده هياف لهذا الشخص: "${savedName}". ناده به (وبما يناسبه من ألقاب الاحترام).${safeName && safeName !== savedName ? ` واسمه الظاهر في واتساب: "${safeName}" (للعلم فقط).` : ""}\n`;
@@ -156,6 +157,7 @@ const HELP = `*أوامر التحكم*
 - *ملاحظة 967...* ← تعرضها
 - *احذف ملاحظة 967...* ← تحذفها
 - *الملاحظات* ← كل الملاحظات
+- *تفاعل تشغيل* / *تفاعل ايقاف* ← التفاعل بالإيموجي
 - *اسم 967...: أبو سالم* ← الاسم الذي يناديه به
 - *الأسماء* ← الأسماء المحفوظة
 - *احذف اسم 967...* ← تحذفه
@@ -363,7 +365,7 @@ async function ownerAction(to, id) {
   }
 }
 
-const NEEDS_REDIS = /^(تعلّم|تعلم|المعلومات|احذف|حذف|الشخصية|الأسلوب|الاسلوب|مسح الشخصية|اوقف|أوقف|شغل|شغّل|الموقوفين|رد\s+\+?\d|انهاء|إنهاء|اسم\s+\+?\d|الأسماء|الاسماء|ملاحظة|الملاحظات|غياب|فئة|اسلوب فئة|أسلوب فئة|الفئات|اختصار|الاختصارات|ملخص|ايقاف|إيقاف|تشغيل|اشعارات|إشعارات|قائمة)/;
+const NEEDS_REDIS = /^(تعلّم|تعلم|المعلومات|احذف|حذف|الشخصية|الأسلوب|الاسلوب|مسح الشخصية|اوقف|أوقف|شغل|شغّل|الموقوفين|رد\s+\+?\d|انهاء|إنهاء|تفاعل|اسم\s+\+?\d|الأسماء|الاسماء|ملاحظة|الملاحظات|غياب|فئة|اسلوب فئة|أسلوب فئة|الفئات|اختصار|الاختصارات|ملخص|ايقاف|إيقاف|تشغيل|اشعارات|إشعارات|قائمة)/;
 
 // يرجع true إذا كانت الرسالة أمراً وتمت معالجتها
 async function ownerText(to, text) {
@@ -385,6 +387,10 @@ async function ownerText(to, text) {
   if (t === "الموقوفين") { await showMuted(to); return true; }
   if ((m = tn.match(/^رد\s+(\+?[\d\s-]{7,})\s*[:：]\s*([\s\S]+)/))) { await ownerReplyTo(to, normNum(m[1]), m[2].trim()); return true; }
   if ((m = tn.match(/^(?:انهاء|إنهاء)\s+(\+?[\d\s-]{7,})$/))) { const n = normNum(m[1]); await r1(["DEL", `human:${n}`]); await sendText(to, `رجّعت البوت مع +${n} ✅`); return true; }
+  if ((m = t.match(/^تفاعل\s+(تشغيل|ايقاف|إيقاف)$/))) {
+    if (m[1] === "تشغيل") await r1(["DEL", "react_off"]); else await r1(["SET", "react_off", "1"]);
+    await sendText(to, m[1] === "تشغيل" ? "التفاعل بالإيموجي مفعّل ✅" : "التفاعل بالإيموجي متوقف ⛔"); return true;
+  }
   // الأسماء
   if ((m = tn.match(/^اسم\s+(\+?[\d\s-]{7,})\s*[:：]\s*([^\n]{1,40})$/))) { const n = normNum(m[1]); await r1(["HSET", "names", n, m[2].trim()]); await sendText(to, `سيناديه البوت: *${m[2].trim()}* (+${n}) ✅`); return true; }
   if ((m = tn.match(/^اسم\s+(\+?[\d\s-]{7,})$/))) { const n = normNum(m[1]); const v = await r1(["HGET", "names", n]); await sendText(to, v ? `+${n}: *${v}*` : "ما له اسم محفوظ."); return true; }
@@ -593,7 +599,17 @@ async function chat(from, msg, name, isOwner) {
     await r1(["EXPIRE", `strikes:${from}`, "86400"]);
     if (strikes >= 3) return autoMute(from, name, "رسائل مزعجة متكررة");
   }
-  const reply = waFormat((raw || "تعذّر الرد الآن. أعد المحاولة بعد قليل.").replace(/\[\[(?:نقل|ازعاج)\]\]/g, ""));
+  const rm = raw && raw.match(/\[\[تفاعل\s*[:：]\s*([^\]\s]{1,8})\s*\]\]/);
+  const emoji = rm && /\p{Extended_Pictographic}/u.test(rm[1]) ? rm[1] : null;
+  let reply = waFormat((raw || "تعذّر الرد الآن. أعد المحاولة بعد قليل.").replace(/\[\[(?:نقل|ازعاج)\]\]/g, "").replace(/\[\[تفاعل[^\]]*\]\]/g, ""));
+  if (emoji) {
+    await wa({ to: from, type: "reaction", reaction: { message_id: msg.id, emoji } });
+    if (!reply) {
+      if (!isOwner) await notifyOwners(from, name, inText, `(تفاعل ${emoji})`);
+      return;
+    }
+  }
+  if (!reply) reply = "تمام.";
   await sendText(from, reply);
   if (raw) await saveTurn(from, saved, reply);
   if (!isOwner) {
