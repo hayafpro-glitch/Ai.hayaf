@@ -209,6 +209,19 @@ function normNum(x) {
   return d;
 }
 
+// القوائم الطويلة تُقسّم إلى صفحات؛ كل رسالة لا تتجاوز 10 صفوف إجمالاً.
+async function sendPagedList(to, kind, heading, rows, offset = 0) {
+  const pageSize = 8; // نحتفظ بصفّين للتنقل ضمن حد WhatsApp البالغ 10
+  const total = rows.length;
+  const start = Math.max(0, Math.min(Math.floor(offset / pageSize) * pageSize, Math.max(0, Math.ceil(total / pageSize) - 1) * pageSize));
+  const pageRows = rows.slice(start, start + pageSize);
+  if (start > 0) pageRows.push({ id: `pg_${kind}_${start - pageSize}`, title: "⬅️ الصفحة السابقة", desc: "العودة للخيارات السابقة" });
+  if (start + pageSize < total) pageRows.push({ id: `pg_${kind}_${start + pageSize}`, title: "➡️ الصفحة التالية", desc: `عرض ${Math.min(pageSize, total - start - pageSize)} خيار تالٍ` });
+  const page = Math.floor(start / pageSize) + 1;
+  const pages = Math.max(1, Math.ceil(total / pageSize));
+  return sendList(to, `${heading}\nالصفحة ${page} من ${pages} · الإجمالي ${total}`, "تنقّل", pageRows);
+}
+
 async function showMenu(to) {
   const [paused, notifyOff, away] = await Promise.all([r1(["GET", "paused"]), r1(["GET", "notify_off"]), getAway()]);
   const status = `البوت: ${paused ? "متوقف ⛔" : "يعمل ✅"}\nالإشعارات: ${notifyOff ? "متوقفة 🔕" : "مفعّلة 🔔"}\nالغياب: ${away ? `${fmtT(away.s)} ← ${fmtT(away.e)} 🌙` : "غير مفعّل"}`;
@@ -232,17 +245,16 @@ async function showMenu(to) {
   ]);
 }
 
-async function showKb(to) {
+async function showKb(to, offset = 0) {
   const kb = await r1(["LRANGE", "kb", "0", "-1"]);
   if (!kb || !kb.length) return sendText(to, "ما علّمتني شيئاً بعد.\nاكتب: *تعلّم:* ثم المعلومة.");
-  const extra = kb.length > 10 ? `\nيوجد ${kb.length - 10} أخرى، احذفها برقمها: *احذف 11*` : "";
-  return sendList(to, `*المعلومات المحفوظة* (${kb.length})\nاختر واحدة لعرضها أو حذفها.${extra}`, "عرض", kb.map((x, i) => ({ id: `kb_${i}`, title: `${i + 1}. ${x}`, desc: x })));
+  return sendPagedList(to, "kb", "*المعلومات المحفوظة*\nاختر معلومة لعرضها أو حذفها.", kb.map((x, i) => ({ id: `kb_${i}`, title: `${i + 1}. ${x}`, desc: x })), offset);
 }
 
-async function showMuted(to) {
+async function showMuted(to, offset = 0) {
   const list = await r1(["SMEMBERS", "muted"]);
   if (!list || !list.length) return sendText(to, "ما فيه أحد موقوف.");
-  return sendList(to, "*الأرقام الموقوفة*\nاضغط رقماً لإعادة تشغيل البوت معه.", "عرض", list.map((n) => ({ id: `unmute_${n}`, title: `+${n}`, desc: "إعادة التشغيل" })));
+  return sendPagedList(to, "muted", "*الأرقام الموقوفة*\nاضغط رقماً لإعادة تشغيل البوت معه.", list.map((n) => ({ id: `unmute_${n}`, title: `+${n}`, desc: "إعادة التشغيل" })), offset);
 }
 
 async function removeKb(i) {
@@ -272,10 +284,10 @@ async function shortcutFor(text) {
   return best ? best.reply : null;
 }
 
-async function showShortcuts(to) {
+async function showShortcuts(to, offset = 0) {
   const list = pairs(await r1(["HGETALL", "sc"]));
   if (!list.length) return sendText(to, "ما فيه ردود جاهزة.\nمثال:\n*اختصار سعر، اسعار: السعر 20$*");
-  return sendList(to, `*الردود الجاهزة* (${list.length})\nاختر واحدة لعرضها أو حذفها.`, "عرض", list.map(([k, v]) => ({ id: `sc_${k}`, title: k, desc: v })));
+  return sendPagedList(to, "shortcuts", "*الردود الجاهزة*\nاختر واحدة لعرضها أو حذفها.", list.map(([k, v]) => ({ id: `sc_${k}`, title: k, desc: v })), offset);
 }
 
 async function showCats(to) {
@@ -330,12 +342,12 @@ async function awayStatus(to) {
   ]);
 }
 
-async function showNotes(to) {
+async function showNotes(to, offset = 0) {
   const flat = (await r1(["HGETALL", "notes"])) || [];
   if (!flat.length) return sendText(to, "ما فيه ملاحظات.\nاكتب: *ملاحظة 967...: نص*");
   const rows = [];
   for (let i = 0; i < flat.length; i += 2) rows.push({ id: `note_${flat[i]}`, title: `+${flat[i]}`, desc: flat[i + 1] });
-  return sendList(to, `*ملاحظات الأشخاص* (${rows.length})\nاختر رقماً لعرضها أو حذفها.`, "عرض", rows);
+  return sendPagedList(to, "notes", "*ملاحظات الأشخاص*\nاختر رقماً لعرض الملاحظة أو حذفها.", rows, offset);
 }
 
 /* ---------- مهام ومتابعات المالك ---------- */
@@ -343,12 +355,12 @@ async function getTasks() {
   const raw = (await r1(["LRANGE", "tasks", "0", "-1"])) || [];
   return raw.map((x) => { try { return JSON.parse(x); } catch { return null; } }).filter(Boolean);
 }
-async function showTasks(to) {
+async function showTasks(to, offset = 0) {
   const tasks = await getTasks();
   const open = tasks.filter((x) => !x.done);
   if (!open.length) return sendText(to, "ما عندك مهام مفتوحة حالياً.\nلإضافة مهمة: *مهمة: متابعة فلان*");
-  const rows = open.slice(0, 10).map((x) => ({ id: `task_${x.id}`, title: `${x.id}. ${x.text}`.slice(0, 24), desc: "اضغط لعرض المهمة وإكمالها" }));
-  return sendList(to, `*المهام المفتوحة* (${open.length})\nالأحدث محفوظة أولاً.`, "المهام", rows);
+  const rows = open.map((x) => ({ id: `task_${x.id}`, title: `${x.id}. ${x.text}`.slice(0, 24), desc: "اضغط لعرض المهمة وإكمالها" }));
+  return sendPagedList(to, "tasks", "*المهام المفتوحة*\nالأحدث محفوظة أولاً. اختر مهمة لعرضها.", rows, offset);
 }
 async function updateTask(to, id, action) {
   const tasks = await getTasks(); const task = tasks.find((x) => x.id === id);
@@ -362,6 +374,11 @@ async function updateTask(to, id, action) {
 async function ownerAction(to, id) {
   let m;
   switch (true) {
+    case !!(m = id.match(/^pg_(kb|muted|shortcuts|notes|tasks)_(\d+)$/)): {
+      const pageOffset = Number(m[2]);
+      const pageRenderers = { kb: showKb, muted: showMuted, shortcuts: showShortcuts, notes: showNotes, tasks: showTasks };
+      return pageRenderers[m[1]](to, pageOffset);
+    }
     case id === "m_menu": return showMenu(to);
     case id === "m_kb": return showKb(to);
     case id === "m_learn": return sendText(to, "اكتب:\n*تعلّم:* ثم المعلومة\n\nمثال:\n_تعلّم: أرد على الرسائل بعد الساعة 5 مساءً_");
