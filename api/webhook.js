@@ -143,8 +143,8 @@ async function buildSystem(isFirst, from, name, saved) {
 
 /* ---------- ذاكرة المحادثة ---------- */
 async function isDuplicate(id) {
-  const res = await r1(["SET", `seen:${id}`, "1", "NX", "EX", "3600"]);
-  return res !== null && res !== "OK";
+  const res = await redis([["SET", `seen:${id}`, "1", "NX", "EX", "604800"]]);
+  return !!res && res[0].result === null; // null = المعرّف مسجل من قبل
 }
 async function getHistory(from) {
   const res = await r1(["LRANGE", `chat:${from}`, "0", "-1"]);
@@ -713,7 +713,7 @@ async function chat(from, msg, name, isOwner) {
     await r1(["EXPIRE", `strikes:${from}`, "86400"]);
     if (strikes >= 3) return autoMute(from, name, "رسائل مزعجة متكررة");
   }
-  const strip = (x) => waFormat(String(x || "").replace(/\[\[(?:نقل|ازعاج)\]\]/g, "").replace(/\[\[تفاعل[^\]]*\]\]/g, ""));
+  const strip = (x) => waFormat(String(x || "").replace(/[أا]خدمك(?:\s+(?:به|فيه))?/g, "أساعدك").replace(/\[\[(?:نقل|ازعاج)\]\]/g, "").replace(/\[\[تفاعل[^\]]*\]\]/g, ""));
   const rm = raw && raw.match(/\[\[تفاعل\s*[:：]\s*([^\]\s]{1,8})\s*\]\]/);
   const tagEmoji = rm && /\p{Extended_Pictographic}/u.test(rm[1]) ? rm[1] : null;
   const ack = msg.type === "text" && history.length > 0 && isAck(msg.text.body);
@@ -732,7 +732,7 @@ async function chat(from, msg, name, isOwner) {
       return;
     }
   }
-  if (!reply) reply = "وصلتني رسالتك.";
+  if (!reply) reply = relay ? "وصلت رسالتك، وسأنقلها لهياف 🌹" : "حيّاك الله 🌹";
   await sendText(from, reply);
   if (raw) await saveTurn(from, saved, reply);
   if (!isOwner) {
@@ -793,6 +793,8 @@ async function handler(req, res) {
     const value = body?.entry?.[0]?.changes?.[0]?.value;
     const msg = value?.messages?.[0];
     if (!msg || value?.metadata?.phone_number_id !== PHONE_NUMBER_ID) return res.status(200).end();
+    // رسائل قديمة تعيد Meta إرسالها: نتجاهل ما مر عليه أكثر من 10 دقائق
+    if (Date.now() / 1000 - Number(msg.timestamp) > 600) return res.status(200).end();
     if (await isDuplicate(msg.id)) return res.status(200).end();
 
     const from = digits(msg.from);
