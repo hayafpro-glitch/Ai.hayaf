@@ -112,7 +112,7 @@ async function askGemini(system, history, parts) {
     systemInstruction: { parts: [{ text: system }] },
     contents: [...history, { role: "user", parts }],
   });
-  const deadline = Date.now() + 22000; // مهلة Vercel 30 ثانية
+  const deadline = Date.now() + 18000; // مهلة Vercel 30 ثانية
   for (const model of GEMINI_MODELS) {
     const left = deadline - Date.now();
     if (left < 2000) break;
@@ -624,6 +624,26 @@ async function rateLimited(from, name) {
   return false;
 }
 
+/* ---------- تجميع الرسائل وتنبيه الأعطال ---------- */
+const GROUP_MS = 5000; // ننتظر 5 ثوانٍ بعد آخر رسالة
+
+async function groupTexts(from, id, text) {
+  const buf = `buf:${from}`, last = `buflast:${from}`;
+  const res = await redis([["RPUSH", buf, text], ["EXPIRE", buf, "60"], ["SET", last, id, "EX", "60"]]);
+  if (!res) return text;
+  await new Promise((done) => setTimeout(done, GROUP_MS));
+  if ((await r1(["GET", last])) !== id) return null;
+  const all = await r1(["LPOP", buf, "20"]); // سحب ذرّي: لا تضيع رسالة وصلت للتو
+  return all && all.length ? all.join("\n") : null;
+}
+
+// تنبيه المالك عند فشل كل الموديلات، مرة واحدة في الساعة
+async function alertOwners() {
+  if (!OWNERS.length) return;
+  if ((await r1(["SET", "alert:gemini", "1", "NX", "EX", "3600"])) !== "OK") return;
+  for (const o of OWNERS) await sendText(o, "⚠️ *تنبيه عطل*\nكل موديلات Gemini فشلت في الرد. راجع Logs في Vercel.");
+}
+
 /* ---------- المحادثة ---------- */
 /* ---------- التفاعل بالإيموجي (بحذر) ---------- */
 const ALLOWED_REACT = ["👍", "🤝", "🙏", "🫡", "❤", "😂", "👌", "✅", "😊", "🌹"];
@@ -695,9 +715,16 @@ async function chat(from, msg, name, isOwner) {
   }
   await markReadTyping(msg.id);
 
+  // تجميع الرسائل المتتالية في رد واحد
+  let text = msg.type === "text" ? msg.text.body : "";
+  if (msg.type === "text") {
+    text = await groupTexts(from, msg.id, text);
+    if (text === null) return; // رسالة أحدث ستتولى الرد
+  }
+
   let parts, saved, inText;
   if (msg.type === "text") {
-    inText = msg.text.body.slice(0, 2000); parts = [{ text: inText }]; saved = inText;
+    inText = text.slice(0, 4000); parts = [{ text: inText }]; saved = inText;
   } else if (msg.type === "location") {
     inText = labelOf(msg); parts = [{ text: `الشخص شارك موقعاً: ${inText}` }]; saved = inText;
   } else if (["audio", "image", "video", "document"].includes(msg.type)) {
@@ -721,6 +748,7 @@ async function chat(from, msg, name, isOwner) {
   const history = await getHistory(from);
   const system = await buildSystem(history.length === 0, from, waName, savedName);
   const raw = await askGemini(system, history, parts);
+  if (!raw) await alertOwners();
   const relay = !!raw && /\[\[نقل\]\]/.test(raw);
   if (!isOwner && raw && /\[\[ازعاج\]\]/.test(raw)) {
     const strikes = await r1(["INCR", `strikes:${from}`]);
