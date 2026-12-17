@@ -125,7 +125,7 @@ async function askGemini(system, history, parts) {
       });
       const data = await r.json();
       const out = data?.candidates?.[0]?.content?.parts?.filter((p) => !p.thought).map((p) => p.text || "").join("");
-      if (out) return out;
+      if (out) { console.log("Gemini model:", model); return out; }
       console.error(`Gemini error (${model}):`, JSON.stringify(data));
     } catch (e) {
       console.error(`Gemini failed (${model}):`, e.message);
