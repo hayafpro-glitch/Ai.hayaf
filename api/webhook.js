@@ -11,7 +11,7 @@ const UTC_OFFSET = process.env.UTC_OFFSET !== undefined ? +process.env.UTC_OFFSE
 const DEFAULT_AWAY_TEXT = "غير متاح حالياً. رسالتك وصلت وسأنقلها لهياف، وسيتواصل معك لاحقاً.";
 const HUMAN_TTL = 7200; // ساعتان: مدة إيقاف البوت بعد ردّك اليدوي
 // الموديلات بالترتيب: إذا فشل واحد ينتقل للي بعده
-const GEMINI_MODELS = [...new Set((process.env.GEMINI_MODELS || "gemini-3.8-flash,gemini-3.6-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite")
+const GEMINI_MODELS = [...new Set((process.env.GEMINI_MODELS || "gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-3.8-flash,gemini-3.6-flash")
   .split(",").map((x) => x.trim()).filter(Boolean))];
 const GRAPH = `https://graph.facebook.com/${process.env.GRAPH_VERSION || "v21.0"}`;
 const digits = (s) => String(s || "").replace(/\D/g, "");
@@ -108,11 +108,11 @@ async function fetchMedia(id, maxMB = 12) {
 
 /* ---------- Gemini ---------- */
 async function askGemini(system, history, parts) {
-  const body = JSON.stringify({
+  const base = {
     systemInstruction: { parts: [{ text: system }] },
     contents: [...history, { role: "user", parts }],
-  });
-  const deadline = Date.now() + 18000; // مهلة Vercel 30 ثانية
+  };
+  const deadline = Date.now() + 30000; // مهلة Vercel 60 ثانية
   for (const model of GEMINI_MODELS) {
     const left = deadline - Date.now();
     if (left < 2000) break;
@@ -120,8 +120,9 @@ async function askGemini(system, history, parts) {
       const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
         method: "POST",
         headers: { "Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY },
-        body,
-        signal: AbortSignal.timeout(Math.min(left, 12000)),
+        // تفكير منخفض لموديلات 3.6 و3.8 حتى لا يتأخر الرد
+        body: JSON.stringify(/gemini-3\.[68]-flash$/.test(model) ? { ...base, generationConfig: { thinkingConfig: { thinkingLevel: "low" } } } : base),
+        signal: AbortSignal.timeout(Math.min(left, 9000)),
       });
       const data = await r.json();
       const out = data?.candidates?.[0]?.content?.parts?.filter((p) => !p.thought).map((p) => p.text || "").join("");
@@ -644,6 +645,20 @@ async function alertOwners() {
   for (const o of OWNERS) await sendText(o, "⚠️ *تنبيه عطل*\nكل موديلات Gemini فشلت في الرد. راجع Logs في Vercel.");
 }
 
+/* ---------- تصنيف العملاء ---------- */
+async function tagLead(from, name, label, inText) {
+  await r1(["HSET", "leads", from, JSON.stringify({ name, label, text: clip(inText, 100), at: Date.now() })]);
+}
+
+async function listLeads(to) {
+  const flat = (await r1(["HGETALL", "leads"])) || [];
+  const rows = [];
+  for (let i = 0; i < flat.length; i += 2) rows.push({ num: flat[i], ...JSON.parse(flat[i + 1]) });
+  if (!rows.length) return sendText(to, "ما فيه عملاء مصنّفين بعد.");
+  rows.sort((a, b) => b.label.includes("مستعجل") - a.label.includes("مستعجل") || b.at - a.at);
+  return sendText(to, "*العملاء المهمين*\n\n" + rows.slice(0, 15).map((x) => `${x.label} — ${x.name || "بدون اسم"} +${x.num}\n"${x.text}"`).join("\n\n"));
+}
+
 /* ---------- المحادثة ---------- */
 /* ---------- التفاعل بالإيموجي (بحذر) ---------- */
 const ALLOWED_REACT = ["👍", "🤝", "🙏", "🫡", "❤", "😂", "👌", "✅", "😊", "🌹"];
@@ -755,7 +770,7 @@ async function chat(from, msg, name, isOwner) {
     await r1(["EXPIRE", `strikes:${from}`, "86400"]);
     if (strikes >= 3) return autoMute(from, name, "رسائل مزعجة متكررة");
   }
-  const strip = (x) => waFormat(String(x || "").replace(/[أا]خدمك(?:\s+(?:به|فيه))?/g, "أساعدك").replace(/\[\[(?:نقل|ازعاج)\]\]/g, "").replace(/\[\[تفاعل[^\]]*\]\]/g, ""));
+  const strip = (x) => waFormat(String(x || "").replace(/[أا]خدمك(?:\s+(?:به|فيه))?/g, "أساعدك").replace(/\[\[(?:نقل|ازعاج|مستعجل|مهتم)\]\]/g, "").replace(/\[\[تفاعل[^\]]*\]\]/g, ""));
   const rm = raw && raw.match(/\[\[تفاعل\s*[:：]\s*([^\]\s]{1,8})\s*\]\]/);
   const tagEmoji = rm && /\p{Extended_Pictographic}/u.test(rm[1]) ? rm[1] : null;
   const ack = msg.type === "text" && history.length > 0 && isAck(msg.text.body);
@@ -778,7 +793,9 @@ async function chat(from, msg, name, isOwner) {
   await sendText(from, reply);
   if (raw) await saveTurn(from, saved, reply);
   if (!isOwner) {
-    if (relay) await relayToOwners(from, name, inText);
+    const label = /\[\[مستعجل\]\]/.test(raw || "") ? "🔴 مستعجل" : /\[\[مهتم\]\]/.test(raw || "") ? "🟢 مهتم" : "";
+    if (label) await tagLead(from, name, label, inText);
+    if (relay || label.includes("مستعجل")) await relayToOwners(from, name, label ? `${label}: ${inText}` : inText);
     else await notifyOwners(from, name, inText, reply);
   }
 }
@@ -874,6 +891,7 @@ async function handler(req, res) {
           return res.status(200).end();
         }
       }
+      if (msg.text.body.trim() === "المهمين") { await listLeads(from); return res.status(200).end(); }
       if (await ownerText(from, msg.text.body)) return res.status(200).end();
     }
 

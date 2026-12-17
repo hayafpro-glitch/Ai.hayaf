@@ -1,3 +1,3 @@
 {
-  "functions": { "api/webhook.js": { "maxDuration": 30 } }
+  "functions": { "api/webhook.js": { "maxDuration": 60 } }
 }
