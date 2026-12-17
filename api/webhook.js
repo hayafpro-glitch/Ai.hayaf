@@ -10,7 +10,9 @@ const RATE_PER_DAY = +(process.env.RATE_PER_DAY || 150);
 const UTC_OFFSET = process.env.UTC_OFFSET !== undefined ? +process.env.UTC_OFFSET : 3; // اليمن
 const DEFAULT_AWAY_TEXT = "غير متاح حالياً. رسالتك وصلت وسأنقلها لهياف، وسيتواصل معك لاحقاً.";
 const HUMAN_TTL = 7200; // ساعتان: مدة إيقاف البوت بعد ردّك اليدوي
-const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+// الموديلات بالترتيب: إذا فشل واحد ينتقل للي بعده
+const GEMINI_MODELS = [...new Set((process.env.GEMINI_MODELS || "gemini-3.8-flash,gemini-3.6-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite")
+  .split(",").map((x) => x.trim()).filter(Boolean))];
 const GRAPH = `https://graph.facebook.com/${process.env.GRAPH_VERSION || "v21.0"}`;
 const digits = (s) => String(s || "").replace(/\D/g, "");
 const OWNERS = (process.env.OWNER_NUMBERS || "").split(",").map(digits).filter(Boolean);
@@ -106,18 +108,30 @@ async function fetchMedia(id, maxMB = 12) {
 
 /* ---------- Gemini ---------- */
 async function askGemini(system, history, parts) {
-  const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY },
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: system }] },
-      contents: [...history, { role: "user", parts }],
-    }),
+  const body = JSON.stringify({
+    systemInstruction: { parts: [{ text: system }] },
+    contents: [...history, { role: "user", parts }],
   });
-  const data = await r.json();
-  const out = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("");
-  if (!out) console.error("Gemini error:", JSON.stringify(data));
-  return out || null;
+  const deadline = Date.now() + 22000; // مهلة Vercel 30 ثانية
+  for (const model of GEMINI_MODELS) {
+    const left = deadline - Date.now();
+    if (left < 2000) break;
+    try {
+      const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY },
+        body,
+        signal: AbortSignal.timeout(Math.min(left, 12000)),
+      });
+      const data = await r.json();
+      const out = data?.candidates?.[0]?.content?.parts?.filter((p) => !p.thought).map((p) => p.text || "").join("");
+      if (out) return out;
+      console.error(`Gemini error (${model}):`, JSON.stringify(data));
+    } catch (e) {
+      console.error(`Gemini failed (${model}):`, e.message);
+    }
+  }
+  return null;
 }
 
 async function buildSystem(isFirst, from, name, saved) {
